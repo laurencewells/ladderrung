@@ -1,0 +1,15 @@
+{
+  "stack": "rust-axum",
+  "upstream": "https://github.com/ndelvalle/rustapi",
+  "upstream_commit": "bea52e0b06c9c5c33f2d8da8bf1fb65754d2d7a8",
+  "license": "MIT",
+  "base_sha": "474231cb606bf5d6d88cb87cab092c66d90804d1",
+  "base": "single LF-normalized squashed commit of ndelvalle/rustapi at bea52e0b06c9c5c33f2d8da8bf1fb65754d2d7a8 (excluding .github), rebuilt by `make_branches.py --base-from <upstream_checkout> <repo_root>`",
+  "branches": "generated deterministically by make_branches.py (fixed author/committer, monotonic timestamps, no signing, core.hooksPath=/dev/null)",
+  "witness_tests": "DB-free integration test targets added by the branches. HTTP witnesses use reqwest against a real loopback server (the create_app router served by axum::serve on 127.0.0.1:0) with a lazy PgPool on a closed port, not tower::ServiceExt::oneshot: tower is not a direct or dev dependency of rustapi and adding it would rewrite upstream's Cargo.toml/Cargo.lock. No Postgres, Docker or external network; witness.py exempts 127.0.0.1/localhost via NO_PROXY/no_proxy so a configured proxy never sees these requests",
+  "deps": "crates fetched once with `cargo fetch --locked` from a base checkout into the default CARGO_HOME; builds go to CARGO_TARGET_DIR=<rung-cache>/grounding-deps/rust-axum/target",
+  "axum_version": "0.8.9",
+  "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "cargo_version": "cargo 1.99.1 (5f94df478 2026-08-27)",
+  "rust_analyzer_version": "rust-analyzer 1.99.1 (58cf8f9c 2026-10-13)"
+}

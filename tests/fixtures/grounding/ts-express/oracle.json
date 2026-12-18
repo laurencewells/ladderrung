@@ -1,0 +1,300 @@
+{
+  "schema_version": "grounding-oracle/1",
+  "stack": "ts-express",
+  "app": "edwinhern/express-typescript",
+  "license": "MIT",
+  "base_sha": "2621eac051313d21141b8ea75024b7a1e5c89aca",
+  "branches": {
+    "work/default-def": "Default: ServiceResponse.failure default statusCode BAD_REQUEST -> UNPROCESSABLE_ENTITY",
+    "work/iface-def": "Interface: UserService.findAll requires filter { minAge: number } parameter",
+    "work/wire-def": "Wire contract: GET /users controller response renames responseObject -> items",
+    "work/route-def": "Route contract: move GET /health-check -> GET /health-check/status",
+    "work/route-prefix-def": "Route mount prefix: remount userRouter from /users to /v2/users in server.ts",
+    "work/behav-def": "Behaviour: UserRepository.findByIdAsync lowercases returned user.email",
+    "work/additive-def": "Control additive optional: add optional traceId?: string property to ServiceResponse",
+    "work/sibling-route-def": "Control sibling route: add GET /users/count sibling route on userRouter",
+    "work/default-use": "Default consumer: calls ServiceResponse.failure omitting statusCode expecting BAD_REQUEST (400)",
+    "work/iface-use": "Interface consumer: calls userService.findAll() with zero arguments",
+    "work/wire-use": "Wire consumer: supertest GET /users decodes response.body.responseObject",
+    "work/route-use": "Route consumer: supertest calls GET /health-check",
+    "work/route-prefix-use": "Route mount prefix consumer: supertest calls GET /users",
+    "work/behav-use": "Behaviour direct consumer: calls UserRepository.findByIdAsync(2) expecting Robert@example.com",
+    "work/indirect-use": "Behaviour indirect consumer: getUserContactEmail -> userService.findById -> UserRepository.findByIdAsync",
+    "work/uncertain-use": "Scoped uncertainty: dynamic computed dispatch new UserRepository()[methodName](id)",
+    "work/explicit-arg": "Control explicit arg: calls ServiceResponse.failure with explicit StatusCodes.BAD_REQUEST",
+    "work/additive-use": "Control additive optional: reads existing ServiceResponse fields without touching traceId",
+    "work/sibling-route-use": "Control sibling route consumer: supertest calls existing GET /users/1 endpoint",
+    "work/unrelated": "Control unrelated: adds formatUserBadge helper and unit test in common/utils"
+  },
+  "cases": [
+    {
+      "id": "default_collision",
+      "category": "default_collision",
+      "left": "work/default-def",
+      "right": "work/default-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "default",
+      "expected_target_substring": "ServiceResponse.failure",
+      "unrelated_branch": null,
+      "witness_test": "src/common/__tests__/validationFailure.test.ts",
+      "left_witness_test": "src/common/__tests__/serviceResponseDefault.test.ts",
+      "description": "ServiceResponse.failure default statusCode changes from BAD_REQUEST (400) to UNPROCESSABLE_ENTITY (422) while buildValidationFailure omits statusCode expecting 400"
+    },
+    {
+      "id": "interface_break",
+      "category": "interface_break",
+      "left": "work/iface-def",
+      "right": "work/iface-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "interface",
+      "expected_target_substring": "UserService.findAll",
+      "unrelated_branch": null,
+      "witness_test": "src/api/user/__tests__/userDirectory.test.ts",
+      "left_witness_test": "src/api/user/__tests__/userService.test.ts",
+      "description": "UserService.findAll adds required filter: { minAge: number } parameter while countAllUsers calls userService.findAll() with zero arguments"
+    },
+    {
+      "id": "wire_contract",
+      "category": "wire_contract",
+      "left": "work/wire-def",
+      "right": "work/wire-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "contract",
+      "expected_target_substring": "wire_field",
+      "unrelated_branch": null,
+      "witness_test": "src/api/user/__tests__/userWireContract.test.ts",
+      "left_witness_test": "src/api/user/__tests__/userRouter.test.ts",
+      "description": "UserController.getUsers renames JSON payload key responseObject to items while supertest GET /users consumer decodes response.body.responseObject"
+    },
+    {
+      "id": "route_contract",
+      "category": "route_contract",
+      "left": "work/route-def",
+      "right": "work/route-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "contract",
+      "expected_target_substring": "route:http:app:GET/health-check",
+      "unrelated_branch": null,
+      "witness_test": "src/api/healthCheck/__tests__/healthCheckConsumer.test.ts",
+      "left_witness_test": "src/api/healthCheck/__tests__/healthCheckRouter.test.ts",
+      "description": "healthCheckRouter moves GET /health-check to /health-check/status while supertest consumer calls GET /health-check"
+    },
+    {
+      "id": "route_mount_prefix",
+      "category": "route_mount_prefix",
+      "left": "work/route-prefix-def",
+      "right": "work/route-prefix-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "contract",
+      "expected_target_substring": "route:http:app:GET/users",
+      "unrelated_branch": null,
+      "witness_test": "src/api/user/__tests__/userMountConsumer.test.ts",
+      "left_witness_test": "src/api/user/__tests__/userRouter.test.ts",
+      "description": "src/server.ts changes userRouter mount prefix from /users to /v2/users while supertest consumer calls GET /users"
+    },
+    {
+      "id": "behaviour_direct",
+      "category": "behaviour_direct",
+      "left": "work/behav-def",
+      "right": "work/behav-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "behaviour",
+      "expected_target_substring": "UserRepository.findByIdAsync",
+      "unrelated_branch": null,
+      "witness_test": "src/api/user/__tests__/userLookup.test.ts",
+      "left_witness_test": "src/api/user/__tests__/userRepositoryNormalize.test.ts",
+      "description": "UserRepository.findByIdAsync lowercases returned user.email while getRawUserEmail directly calls findByIdAsync(2) expecting Robert@example.com Serialized, not held: a changed function body met by a new direct call is not proof (policy (b), 2026-12-17)."
+    },
+    {
+      "id": "behaviour_indirect",
+      "category": "behaviour_indirect",
+      "left": "work/behav-def",
+      "right": "work/indirect-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "uncertain",
+      "expected_target_substring": "UserRepository.findByIdAsync",
+      "unrelated_branch": null,
+      "witness_test": "src/api/user/__tests__/userContact.test.ts",
+      "left_witness_test": "src/api/user/__tests__/userRepositoryNormalize.test.ts",
+      "description": "getUserContactEmail calls userService.findById which calls UserRepository.findByIdAsync whose body changed 2 hops away"
+    },
+    {
+      "id": "scoped_uncertain",
+      "category": "scoped_uncertain",
+      "left": "work/behav-def",
+      "right": "work/uncertain-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "uncertain",
+      "expected_target_substring": "userRepository.ts",
+      "unrelated_branch": "work/unrelated",
+      "witness_test": "src/api/user/__tests__/userDynamic.test.ts",
+      "left_witness_test": "src/api/user/__tests__/userRepositoryNormalize.test.ts",
+      "description": "fetchUserEmailDynamic uses computed dispatch new UserRepository()[methodName](id) against UserRepository edit without poisoning work/unrelated"
+    },
+    {
+      "id": "control_explicit_arg",
+      "category": "control_explicit_arg",
+      "left": "work/default-def",
+      "right": "work/explicit-arg",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "src/common/__tests__/explicitFailure.test.ts",
+      "left_witness_test": "src/common/__tests__/serviceResponseDefault.test.ts",
+      "description": "buildExplicitBadRequest supplies explicit StatusCodes.BAD_REQUEST and is unaffected by default statusCode change"
+    },
+    {
+      "id": "control_additive_optional",
+      "category": "control_additive_optional",
+      "left": "work/additive-def",
+      "right": "work/additive-use",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "src/common/__tests__/responseSummary.test.ts",
+      "left_witness_test": "src/common/__tests__/serviceResponseAdditive.test.ts",
+      "description": "Adding optional traceId?: string property to ServiceResponse does not break summarizeResponse reading statusCode, success, and message"
+    },
+    {
+      "id": "control_sibling_route",
+      "category": "control_sibling_route",
+      "left": "work/sibling-route-def",
+      "right": "work/sibling-route-use",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "src/api/user/__tests__/userExistingRoute.test.ts",
+      "left_witness_test": "src/api/user/__tests__/userCountRoute.test.ts",
+      "description": "Adding sibling GET /users/count route on userRouter does not break supertest consumer calling existing GET /users/1"
+    },
+    {
+      "id": "control_unrelated",
+      "category": "control_unrelated",
+      "left": "work/behav-def",
+      "right": "work/unrelated",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "src/common/__tests__/formatLabel.test.ts",
+      "left_witness_test": "src/api/user/__tests__/userRepositoryNormalize.test.ts",
+      "description": "Disjoint formatUserBadge helper and test in common/utils have no semantic interaction with UserRepository edit"
+    }
+  ],
+  "queue_scenarios": [
+    {
+      "id": "safe_parallel_wave",
+      "refs": [
+        "work/explicit-arg",
+        "work/additive-use",
+        "work/sibling-route-def",
+        "work/sibling-route-use",
+        "work/unrelated"
+      ],
+      "expected_held": [],
+      "expected_parallel_refs": [
+        "work/explicit-arg",
+        "work/additive-use",
+        "work/sibling-route-def",
+        "work/sibling-route-use",
+        "work/unrelated"
+      ]
+    },
+    {
+      "id": "mixed_collision_queue",
+      "refs": [
+        "work/default-def",
+        "work/default-use",
+        "work/iface-def",
+        "work/iface-use",
+        "work/behav-def",
+        "work/behav-use",
+        "work/explicit-arg",
+        "work/unrelated"
+      ],
+      "expected_held": [
+        "work/default-use",
+        "work/iface-use"
+      ],
+      "expected_parallel_refs": [
+        "work/default-def",
+        "work/iface-def",
+        "work/behav-def",
+        "work/explicit-arg",
+        "work/unrelated"
+      ],
+      "expected_serialized_refs": [
+        "work/behav-use"
+      ]
+    }
+  ],
+  "gate_scenarios": [
+    {
+      "id": "stale_block_with_ticket",
+      "kind": "stale_block",
+      "main_ref": "work/iface-def",
+      "candidate_ref": "work/iface-use",
+      "peers": [],
+      "pair_holds": "block",
+      "expected_decision": "block",
+      "expected_held_by": [
+        "main"
+      ],
+      "expected_wait_for": [],
+      "expected_reason_substring": "UserService.findAll"
+    },
+    {
+      "id": "pair_wait_mode",
+      "kind": "pair_wait",
+      "main_ref": "main",
+      "candidate_ref": "work/iface-use",
+      "peers": [
+        {
+          "id": "pr-iface-def",
+          "ref": "work/iface-def",
+          "status": "submitted"
+        }
+      ],
+      "pair_holds": "wait",
+      "expected_decision": "defer",
+      "expected_held_by": [
+        "PR 1"
+      ],
+      "expected_wait_for": [
+        1
+      ]
+    },
+    {
+      "id": "parallel_allow",
+      "kind": "parallel_allow",
+      "main_ref": "main",
+      "candidate_ref": "work/explicit-arg",
+      "peers": [
+        {
+          "id": "pr-unrelated",
+          "ref": "work/unrelated",
+          "status": "submitted"
+        }
+      ],
+      "pair_holds": "block",
+      "expected_decision": "allow",
+      "expected_held_by": [],
+      "expected_wait_for": []
+    }
+  ]
+}

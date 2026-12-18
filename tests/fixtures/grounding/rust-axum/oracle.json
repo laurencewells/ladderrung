@@ -1,0 +1,314 @@
+{
+  "schema_version": "grounding-oracle/1",
+  "stack": "rust-axum",
+  "app": "ndelvalle/rustapi",
+  "license": "MIT",
+  "base_sha": "474231cb606bf5d6d88cb87cab092c66d90804d1",
+  "branches": {
+    "work/default-def": "Default: CustomResponseBuilder default status_code OK -> NO_CONTENT",
+    "work/iface-def": "Interface: Error::conflict takes every message of the field as &[&str]",
+    "work/wire-def": "Wire contract: GET /status JSON field status -> state via #[serde(rename)]",
+    "work/route-def": "Route contract: move GET /status -> GET /status/health",
+    "work/route-prefix-def": "Route mount prefix: nest the public cat routes under /v2 instead of /v1 in src/app.rs",
+    "work/behav-def": "Behaviour: Claims::new token lifetime 30 days -> 7 days",
+    "work/additive-def": "Additive optional: CatResponse gains #[serde(default)] nickname: Option<String>",
+    "work/sibling-route-def": "Control sibling route: add GET /status/ping beside GET /status in src/routes/status.rs",
+    "work/default-use": "Default consumer: ok_json builds CustomResponseBuilder with ..Default::default() expecting 200 OK",
+    "work/iface-use": "Interface consumer: calls Error::conflict(field, message) with a single &str message",
+    "work/wire-use": "Wire consumer: GET /status test reads body[\"status\"] via serde_json::Value",
+    "work/route-use": "Route consumer: test calls GET /status",
+    "work/route-prefix-use": "Route mount prefix consumer: test calls GET /v1/cats expecting 401 without a token",
+    "work/behav-use": "Behaviour direct consumer: calls Claims::new expecting a 30 day lifetime",
+    "work/indirect-use": "Behaviour indirect consumer: issue_token -> token::create -> Claims::new, expects a 30 day token",
+    "work/uncertain-use": "Scoped uncertainty: test calls GET /status through a URL joined at run time (dynamic route read)",
+    "work/explicit-arg": "Control explicit arg: ok_json_explicit sets status_code: StatusCode::OK with ..Default::default()",
+    "work/additive-use": "Control additive optional: decodes CatResponse and reads the existing name field",
+    "work/sibling-route-use": "Control sibling route consumer: test calls the existing GET /status",
+    "work/unrelated": "Control unrelated: adds to_rfc3339_millis date helper and test in common/date.rs",
+    "work/wire-envelope-def": "Wire contract (cross-file): src/errors.rs error envelope key message -> detail",
+    "work/wire-envelope-use": "Wire consumer (cross-file): GET /v1/cats/42 without a token reads the error body's message field"
+  },
+  "cases": [
+    {
+      "id": "default_collision",
+      "category": "default_collision",
+      "left": "work/default-def",
+      "right": "work/default-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "default",
+      "expected_target_substring": "CustomResponseBuilder",
+      "unrelated_branch": null,
+      "witness_test": "ok_json_response::ok_json_answers_ok_by_default",
+      "left_witness_test": "response_builder_default::empty_builder_answers_no_content",
+      "description": "CustomResponseBuilder's impl Default changes status_code from OK to NO_CONTENT while ok_json builds the builder with ..Default::default() and expects 200 OK"
+    },
+    {
+      "id": "interface_break",
+      "category": "interface_break",
+      "left": "work/iface-def",
+      "right": "work/iface-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "interface",
+      "expected_target_substring": "Error.conflict",
+      "unrelated_branch": null,
+      "witness_test": "email_conflict::email_conflict_answers_409",
+      "left_witness_test": "conflict_messages::conflict_lists_every_message",
+      "description": "Error::conflict changes its message parameter from &str to &[&str] while the consumer passes a single &str (E0308 when merged)"
+    },
+    {
+      "id": "wire_contract",
+      "category": "wire_contract",
+      "left": "work/wire-def",
+      "right": "work/wire-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "contract",
+      "expected_target_substring": "wire_field:http:app:GET/status",
+      "unrelated_branch": null,
+      "witness_test": "status_body::status_body_reports_status_field",
+      "left_witness_test": "status_state_field::status_body_reports_state",
+      "description": "GET /status renames its JSON field status to state with #[serde(rename)] while the consumer test reads body[\"status\"] via serde_json::Value (compiles, fails at run time)"
+    },
+    {
+      "id": "wire_contract_cross_file",
+      "category": "wire_contract_cross_file",
+      "left": "work/wire-envelope-def",
+      "right": "work/wire-envelope-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "contract",
+      "expected_target_substring": "wire_field:http:app:GET/v1/cats/*",
+      "unrelated_branch": null,
+      "witness_test": "cat_auth_error_message::unauthenticated_cat_error_has_message",
+      "left_witness_test": "error_envelope_detail::unauthenticated_cat_error_has_detail",
+      "description": "src/errors.rs renames the error envelope key message to detail in Error's IntoResponse json! while the consumer test calls GET /v1/cats/42 without a token (401 from the auth route_layer, no DB) and reads body[\"message\"] (compiles, fails at run time)"
+    },
+    {
+      "id": "route_contract",
+      "category": "route_contract",
+      "left": "work/route-def",
+      "right": "work/route-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "contract",
+      "expected_target_substring": "route:http:app:GET/status",
+      "unrelated_branch": null,
+      "witness_test": "status_route::status_route_answers",
+      "left_witness_test": "status_health_route::status_health_route_answers",
+      "description": "src/routes/status.rs moves GET /status to GET /status/health while the consumer test calls GET /status"
+    },
+    {
+      "id": "route_mount_prefix",
+      "category": "route_mount_prefix",
+      "left": "work/route-prefix-def",
+      "right": "work/route-prefix-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "contract",
+      "expected_target_substring": "route:http:app:GET/v1/cats",
+      "unrelated_branch": null,
+      "witness_test": "cats_v1_mount::v1_cats_requires_authentication",
+      "left_witness_test": "cats_v2_mount::v2_cats_requires_authentication",
+      "description": "src/app.rs changes .nest(\"/v1\", ...) to .nest(\"/v2\", ...) while the consumer test calls GET /v1/cats expecting 401"
+    },
+    {
+      "id": "behaviour_direct",
+      "category": "behaviour_direct",
+      "left": "work/behav-def",
+      "right": "work/behav-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "behaviour",
+      "expected_target_substring": "Claims.new",
+      "unrelated_branch": null,
+      "witness_test": "claims_month::new_claims_last_thirty_days",
+      "left_witness_test": "claims_lifetime::claims_expire_after_seven_days",
+      "description": "Claims::new shortens the token lifetime from 30 to 7 days while the consumer calls Claims::new directly expecting 30 days Serialized, not held: a changed function body met by a new direct call is not proof (policy (b), 2026-12-17)."
+    },
+    {
+      "id": "behaviour_indirect",
+      "category": "behaviour_indirect",
+      "left": "work/behav-def",
+      "right": "work/indirect-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "uncertain",
+      "expected_target_substring": "Claims.new",
+      "unrelated_branch": null,
+      "witness_test": "issued_token_lifetime::issued_token_lasts_thirty_days",
+      "left_witness_test": "claims_lifetime::claims_expire_after_seven_days",
+      "description": "The consumer's issue_token helper calls token::create which calls Claims::new, whose body changed 3 hops from the test"
+    },
+    {
+      "id": "scoped_uncertain",
+      "category": "scoped_uncertain",
+      "left": "work/route-def",
+      "right": "work/uncertain-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "uncertain",
+      "expected_target_substring": "status_dynamic.rs",
+      "unrelated_branch": "work/unrelated",
+      "witness_test": "status_dynamic::dynamic_status_endpoint_answers",
+      "left_witness_test": "status_health_route::status_health_route_answers",
+      "description": "The consumer calls GET /status through a URL joined at run time (dynamic_route_read) against the moved /status route without poisoning work/unrelated"
+    },
+    {
+      "id": "control_explicit_arg",
+      "category": "control_explicit_arg",
+      "left": "work/default-def",
+      "right": "work/explicit-arg",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "ok_json_explicit_status::ok_json_with_explicit_status_answers_ok",
+      "left_witness_test": "response_builder_default::empty_builder_answers_no_content",
+      "description": "ok_json_explicit sets status_code: StatusCode::OK explicitly with ..Default::default() and is unaffected by the default status change"
+    },
+    {
+      "id": "control_additive_optional",
+      "category": "control_additive_optional",
+      "left": "work/additive-def",
+      "right": "work/additive-use",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "cat_response_decode::cat_response_decodes_name",
+      "left_witness_test": "cat_response_nickname::cat_response_nickname_is_optional",
+      "description": "Adding an optional #[serde(default)] nickname: Option<String> field to CatResponse does not break decoding a CatResponse and reading its name"
+    },
+    {
+      "id": "control_sibling_route",
+      "category": "control_sibling_route",
+      "left": "work/sibling-route-def",
+      "right": "work/sibling-route-use",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "status_existing_route::existing_status_route_answers",
+      "left_witness_test": "status_ping_route::status_ping_answers_pong",
+      "description": "Adding sibling GET /status/ping in src/routes/status.rs does not break the consumer test calling the existing GET /status"
+    },
+    {
+      "id": "control_unrelated",
+      "category": "control_unrelated",
+      "left": "work/behav-def",
+      "right": "work/unrelated",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "date_format::formats_dates_as_rfc3339_millis",
+      "left_witness_test": "claims_lifetime::claims_expire_after_seven_days",
+      "description": "A disjoint date formatting helper and test in common/date.rs have no semantic interaction with the Claims::new edit"
+    }
+  ],
+  "queue_scenarios": [
+    {
+      "id": "safe_parallel_wave",
+      "refs": [
+        "work/explicit-arg",
+        "work/additive-use",
+        "work/sibling-route-def",
+        "work/sibling-route-use",
+        "work/unrelated"
+      ],
+      "expected_held": [],
+      "expected_parallel_refs": [
+        "work/explicit-arg",
+        "work/additive-use",
+        "work/sibling-route-def",
+        "work/sibling-route-use",
+        "work/unrelated"
+      ]
+    },
+    {
+      "id": "mixed_collision_queue",
+      "refs": [
+        "work/default-def",
+        "work/default-use",
+        "work/iface-def",
+        "work/iface-use",
+        "work/route-def",
+        "work/route-use",
+        "work/explicit-arg",
+        "work/unrelated"
+      ],
+      "expected_held": [
+        "work/default-use",
+        "work/iface-use",
+        "work/route-use"
+      ],
+      "expected_parallel_refs": [
+        "work/default-def",
+        "work/iface-def",
+        "work/route-def",
+        "work/explicit-arg",
+        "work/unrelated"
+      ]
+    }
+  ],
+  "gate_scenarios": [
+    {
+      "id": "stale_block_with_ticket",
+      "kind": "stale_block",
+      "main_ref": "work/route-def",
+      "candidate_ref": "work/route-use",
+      "peers": [],
+      "pair_holds": "block",
+      "expected_decision": "block",
+      "expected_held_by": [
+        "main"
+      ],
+      "expected_wait_for": [],
+      "expected_reason_substring": "route:http:app:GET/status"
+    },
+    {
+      "id": "pair_wait_mode",
+      "kind": "pair_wait",
+      "main_ref": "main",
+      "candidate_ref": "work/route-use",
+      "peers": [
+        {
+          "id": "pr-route-def",
+          "ref": "work/route-def",
+          "status": "submitted"
+        }
+      ],
+      "pair_holds": "wait",
+      "expected_decision": "defer",
+      "expected_held_by": [
+        "PR 1"
+      ],
+      "expected_wait_for": [
+        1
+      ]
+    },
+    {
+      "id": "parallel_allow",
+      "kind": "parallel_allow",
+      "main_ref": "main",
+      "candidate_ref": "work/explicit-arg",
+      "peers": [
+        {
+          "id": "pr-unrelated",
+          "ref": "work/unrelated",
+          "status": "submitted"
+        }
+      ],
+      "pair_holds": "block",
+      "expected_decision": "allow",
+      "expected_held_by": [],
+      "expected_wait_for": []
+    }
+  ]
+}

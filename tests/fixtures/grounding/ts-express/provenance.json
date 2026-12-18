@@ -1,0 +1,11 @@
+{
+  "stack": "ts-express",
+  "upstream": "https://github.com/edwinhern/express-typescript",
+  "upstream_commit": "983fa0413659cd921c5754b00f7817903eb91364",
+  "license": "MIT",
+  "base_sha": "2621eac051313d21141b8ea75024b7a1e5c89aca",
+  "base": "single LF-normalized squashed commit of edwinhern/express-typescript at 983fa0413659cd921c5754b00f7817903eb91364 (excluding node_modules, .env, pnpm-lock.yaml, .github, .vscode)",
+  "branches": "generated deterministically by make_branches.py (fixed author/committer, monotonic timestamps, no signing)",
+  "node_version": "v22.23.2",
+  "typescript_version": "5.7.3"
+}

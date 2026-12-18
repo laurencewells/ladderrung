@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 450" role="img" aria-label="Two agent branches leave main. Alice changes the default of price. Bob adds total, which calls price, in another file. Git merges them cleanly; Rung's gate blocks the second merge.">
+  <title>Two agent branches can merge cleanly and still break main</title>
+  <style>
+    .lbl { font: 600 15px "Avenir Next", "Segoe UI", "Helvetica Neue", Arial, sans-serif; fill: #1B2A41; }
+    .small { font-weight: 500; font-size: 14px; fill: #4A5566; }
+    .code { font: 14px ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+    .head { font: 700 16px "Avenir Next", "Segoe UI", "Helvetica Neue", Arial, sans-serif; fill: #1B2A41; }
+  </style>
+  <defs>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#DDE2E6" stroke-width="1"/>
+    </pattern>
+  </defs>
+  <rect x="0.5" y="0.5" width="899" height="449" fill="#F2F4F1" stroke="#1B2A41"/>
+  <rect x="1" y="1" width="898" height="448" fill="url(#grid)"/>
+
+  <!-- main -->
+  <path d="M30 160 H870" stroke="#1B2A41" stroke-width="4" fill="none"/>
+  <text class="lbl" x="30" y="190">main</text>
+
+  <!-- alice -->
+  <path d="M110 160 C170 160 170 70 230 70 H660 C720 70 720 160 780 160" stroke="#1F7A6D" stroke-width="3.5" fill="none" stroke-linecap="round"/>
+  <text class="lbl" x="240" y="52" style="fill:#1F7A6D">agent/alice</text>
+  <circle cx="420" cy="70" r="9" fill="#1F7A6D"/>
+  <text class="code" x="438" y="64" style="fill:#1F7A6D">price(discount=0.1)</text>
+  <text class="lbl small" x="438" y="96">was discount=0</text>
+
+  <!-- bob -->
+  <path d="M150 160 C210 160 210 250 270 250 H660 C720 250 720 160 780 160" stroke="#7A3E6D" stroke-width="3.5" fill="none" stroke-linecap="round"/>
+  <text class="lbl" x="240" y="300" style="fill:#7A3E6D">agent/bob</text>
+  <circle cx="420" cy="250" r="9" fill="#7A3E6D"/>
+  <text class="code" x="438" y="278" style="fill:#7A3E6D">total() → price(x)</text>
+  <text class="lbl small" x="438" y="236">new caller, in another file</text>
+
+  <!-- the meeting -->
+  <path d="M420 241 V79" stroke="#D99A00" stroke-width="3" stroke-dasharray="7 6" fill="none"/>
+  <rect x="358" y="146" width="124" height="28" rx="4" fill="#FFF6DD" stroke="#D99A00" stroke-width="2"/>
+  <text class="lbl" x="420" y="165" text-anchor="middle">they meet</text>
+
+  <!-- the merge point -->
+  <circle cx="780" cy="160" r="11" fill="#F2F4F1" stroke="#1B2A41" stroke-width="4"/>
+  <text class="lbl small" x="780" y="130" text-anchor="middle">merge</text>
+
+  <!-- the verdicts -->
+  <rect x="30" y="330" width="420" height="92" fill="#F2F4F1" stroke="#1B2A41"/>
+  <rect x="450" y="330" width="420" height="92" fill="#FFF6DD" stroke="#1B2A41"/>
+  <text class="head" x="50" y="362">git merge: clean</text>
+  <text class="lbl small" x="50" y="388">Different files, no textual conflict.</text>
+  <text class="lbl small" x="50" y="408">CI passed on each branch alone.</text>
+  <text class="head" x="470" y="362">rung factory gate: block</text>
+  <text class="lbl small" x="470" y="388">alice changes the default of price, and bob's total</text>
+  <text class="lbl small" x="470" y="408">relies on it. bob's retry gets a ticket saying so.</text>
+</svg>

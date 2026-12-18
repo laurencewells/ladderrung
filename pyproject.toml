@@ -1,0 +1,55 @@
+[project]
+name = "rung"
+version = "0.3.0"
+description = "Rung + Ladder: a compiler-aware pre-merge gate and merge queue for parallel AI coding agents"
+readme = "README.md"
+authors = [
+    { name = "laurencewells", email = "24591884+laurencewells@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "httpx>=0.28.1",
+    "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+graph = [
+    "tree-sitter==0.26.1",
+    "tree-sitter-language-pack==0.13.0",
+]
+
+[project.scripts]
+rung = "rung.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.11.14,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "pytest-xdist>=3.8.0",
+    "ruff>=0.17.5",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.mypy]
+strict = true
+packages = ["rung"]
+mypy_path = "src"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+norecursedirs = ["tests/fixtures", ".*", "node_modules"]
+markers = [
+    "slow: took 10 s or more in a parallel run; excluded from the fast lane (-m \"not slow\")",
+]
