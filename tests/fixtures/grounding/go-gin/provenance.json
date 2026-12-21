@@ -1,0 +1,10 @@
+{
+  "stack": "go-gin",
+  "upstream": "https://github.com/gothinkster/golang-gin-realworld-example-app",
+  "upstream_commit": "de2be2a (ci: realworld freshness (#60))",
+  "license": "MIT",
+  "base_sha": "2a0a1f23cdabb98ee0afbe9c2019aeb9b404acfe",
+  "base": "single squashed commit of the upstream tree at de2be2a from tests/fixtures/replays/go-evidence.tar.gz",
+  "branches": "generated deterministically by make_branches.py (fixed author/committer, monotonic timestamps, no signing)",
+  "go_version": "go1.27.4"
+}

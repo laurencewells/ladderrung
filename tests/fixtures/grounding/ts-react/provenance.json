@@ -1,0 +1,12 @@
+{
+  "stack": "ts-react",
+  "upstream": "https://github.com/alan2207/bulletproof-react",
+  "upstream_commit": "9506629ed003a561c6627735480cce4994244bb4",
+  "subdirectory": "apps/react-vite",
+  "license": "MIT",
+  "base_sha": "4eeac273cc1fcdc1706b4986df8231e212555351",
+  "base": "pinned base commit of alan2207/bulletproof-react (apps/react-vite) from tests/fixtures/replays/typescript-evidence.tar.gz",
+  "branches": "generated deterministically by make_branches.py (fixed author/committer, monotonic timestamps, no signing)",
+  "node_version": "v22.23.2",
+  "typescript_version": "5.7.3"
+}

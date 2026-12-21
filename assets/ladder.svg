@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 400" role="img" aria-label="How it fits a factory, three rungs. 1: a step in your merge loop, rung factory gate, no server. 2: land in waves, rung factory land. 3: Ladder across machines, rung factory serve, submit and worker.">
+  <title>How Rung + Ladder fit a factory</title>
+  <style>
+    .t { font: 700 17px "Avenir Next", "Segoe UI", "Helvetica Neue", Arial, sans-serif; fill: #1B2A41; }
+    .p { font: 15px "Avenir Next", "Segoe UI", "Helvetica Neue", Arial, sans-serif; fill: #1B2A41; }
+    .c { font: 14px ui-monospace, "SF Mono", Menlo, Consolas, monospace; fill: #1B2A41; }
+    .m { font: 14px "Avenir Next", "Segoe UI", "Helvetica Neue", Arial, sans-serif; fill: #4A5566; }
+    .n { font: 700 16px "Avenir Next", "Segoe UI", "Helvetica Neue", Arial, sans-serif; fill: #1B2A41; }
+  </style>
+  <defs>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#DDE2E6" stroke-width="1"/>
+    </pattern>
+  </defs>
+  <rect x="0.5" y="0.5" width="899" height="399" fill="#F2F4F1" stroke="#1B2A41"/>
+  <rect x="1" y="1" width="898" height="398" fill="url(#grid)"/>
+  <text class="m" x="44" y="36">Start at the bottom rung. Each one up goes deeper into the factory.</text>
+
+  <!-- rails -->
+  <rect x="44" y="52" width="6" height="330" fill="#1B2A41"/>
+  <rect x="124" y="52" width="6" height="330" fill="#1B2A41"/>
+
+  <!-- rung 3 -->
+  <rect x="44" y="102" width="86" height="6" fill="#1B2A41"/>
+  <circle cx="87" cy="105" r="17" fill="#F2F4F1" stroke="#1B2A41" stroke-width="3"/>
+  <text class="n" x="87" y="111" text-anchor="middle">3</text>
+  <text class="t" x="164" y="88">Ladder across machines</text>
+  <text class="p" x="164" y="112"><tspan class="c">rung factory serve</tspan> coordinates; each machine runs <tspan class="c">submit</tspan> and <tspan class="c">worker</tspan>.</text>
+  <text class="m" x="164" y="134">No containers, no toolchain on the server. SQLite state, signed tickets.</text>
+
+  <!-- rung 2 -->
+  <rect x="44" y="212" width="86" height="6" fill="#1B2A41"/>
+  <circle cx="87" cy="215" r="17" fill="#F2F4F1" stroke="#1B2A41" stroke-width="3"/>
+  <text class="n" x="87" y="221" text-anchor="middle">2</text>
+  <text class="t" x="164" y="198">Land in waves</text>
+  <text class="p" x="164" y="222"><tspan class="c">rung factory land</tspan> lands unrelated branches together, checks uncertain</text>
+  <text class="p" x="164" y="242">pairs one at a time, and splits a failed batch to find the culprit.</text>
+  <text class="m" x="164" y="264">Uses your project's own check command.</text>
+
+  <!-- rung 1 -->
+  <rect x="44" y="322" width="86" height="6" fill="#1B2A41"/>
+  <circle cx="87" cy="325" r="17" fill="#F2F4F1" stroke="#1B2A41" stroke-width="3"/>
+  <text class="n" x="87" y="331" text-anchor="middle">1</text>
+  <text class="t" x="164" y="308">A step in your merge loop</text>
+  <text class="p" x="164" y="332">Before each merge, <tspan class="c">rung factory gate</tspan> answers allow, block or defer,</text>
+  <text class="p" x="164" y="352">and keeps each task's place in the queue across retries.</text>
+  <text class="m" x="164" y="374">No server, no config, nothing written into the repository.</text>
+</svg>

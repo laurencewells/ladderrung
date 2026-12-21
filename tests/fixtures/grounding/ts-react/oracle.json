@@ -1,0 +1,290 @@
+{
+  "schema_version": "grounding-oracle/1",
+  "stack": "ts-react",
+  "app": "alan2207/bulletproof-react",
+  "license": "MIT",
+  "base_sha": "4eeac273cc1fcdc1706b4986df8231e212555351",
+  "branches": {
+    "work/default-def": "Default: useDisclosure(initial = false -> true) with existing callers preserved",
+    "work/iface-def": "Interface: rename Meta.total -> Meta.totalCount in api.ts and MSW handlers",
+    "work/wire-def": "Wire contract: rename MSW discussions meta.total -> meta.totalCount payload key",
+    "work/route-def": "Route contract: move GET /discussions -> /discussion-list",
+    "work/behav-def": "Behaviour: formatDate switches from long month format to YYYY-MM-DD HH:mm",
+    "work/indirect-def": "Behaviour indirect: getDiscussions sends limit=5 and handler honours limit",
+    "work/query-def": "Query key contract: rename ['discussions'] -> ['discussion-list'] in getDiscussionsQueryOptions",
+    "work/additive-def": "Control additive optional: add optional subtitle?: string to Discussion",
+    "work/sibling-route-def": "Control sibling route: add GET /discussions/stats MSW handler",
+    "work/default-use": "Default consumer: useDiscussionPreview calls useDisclosure() expecting false",
+    "work/iface-use": "Interface consumer: DiscussionTotal reads meta.total via Meta type",
+    "work/wire-use": "Wire consumer: getDiscussionTotal decodes meta.total from GET /discussions payload",
+    "work/route-use": "Route consumer: countDiscussions calls GET /discussions via api client",
+    "work/behav-use": "Behaviour direct consumer: formatCreatedLabel formats timestamp via formatDate",
+    "work/indirect-use": "Behaviour indirect consumer: DiscussionCount -> useDiscussions -> getDiscussionsQueryOptions -> getDiscussions",
+    "work/uncertain-use": "Scoped uncertainty: computed hook lookup disclosure[name]() against useDisclosure",
+    "work/query-use": "Query key consumer: refreshDiscussions invalidates ['discussions'] cache key",
+    "work/explicit-arg": "Control explicit arg: useExplicitPreview calls useDisclosure(false)",
+    "work/additive-use": "Control additive optional: reads Discussion.title and body without subtitle",
+    "work/sibling-route-use": "Control sibling route consumer: calls existing GET /discussions endpoint",
+    "work/unrelated": "Control unrelated: update Head defaultTitle to Bulletproof Discussions"
+  },
+  "cases": [
+    {
+      "id": "default_collision",
+      "category": "default_collision",
+      "left": "work/default-def",
+      "right": "work/default-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "default",
+      "expected_target_substring": "useDisclosure",
+      "unrelated_branch": null,
+      "witness_test": "src/features/discussions/__tests__/discussion-preview.test.tsx",
+      "left_witness_test": "src/hooks/__tests__/use-disclosure.test.ts",
+      "description": "useDisclosure default changes from false to true while useDiscussionPreview calls useDisclosure() expecting false"
+    },
+    {
+      "id": "interface_break",
+      "category": "interface_break",
+      "left": "work/iface-def",
+      "right": "work/iface-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "interface",
+      "expected_target_substring": "Meta.total",
+      "unrelated_branch": null,
+      "witness_test": "src/features/discussions/__tests__/discussion-total.test.tsx",
+      "description": "Meta.total is renamed to Meta.totalCount in src/types/api.ts while DiscussionTotal reads meta.total via Meta"
+    },
+    {
+      "id": "wire_contract",
+      "category": "wire_contract",
+      "left": "work/wire-def",
+      "right": "work/wire-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "contract",
+      "expected_target_substring": "wire_field",
+      "unrelated_branch": null,
+      "witness_test": "src/features/discussions/__tests__/discussion-wire-total.test.ts",
+      "description": "MSW GET /discussions handler renames meta.total payload key to totalCount without changing api.ts while consumer decodes meta.total"
+    },
+    {
+      "id": "route_contract",
+      "category": "route_contract",
+      "left": "work/route-def",
+      "right": "work/route-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "contract",
+      "expected_target_substring": "route:http:app:GET/discussions",
+      "unrelated_branch": null,
+      "witness_test": "src/features/discussions/__tests__/count-discussions.test.ts",
+      "description": "MSW GET /discussions route moves to /discussion-list while countDiscussions calls api.get('/discussions')"
+    },
+    {
+      "id": "behaviour_direct",
+      "category": "behaviour_direct",
+      "left": "work/behav-def",
+      "right": "work/behav-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "behaviour",
+      "expected_target_substring": "formatDate",
+      "unrelated_branch": null,
+      "witness_test": "src/utils/__tests__/format-label.test.ts",
+      "description": "formatDate changes output format to YYYY-MM-DD HH:mm while formatCreatedLabel expects long month format Serialized, not held: a changed function body met by a new direct call is not proof (policy (b), 2026-12-17)."
+    },
+    {
+      "id": "behaviour_indirect",
+      "category": "behaviour_indirect",
+      "left": "work/indirect-def",
+      "right": "work/indirect-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "uncertain",
+      "expected_target_substring": "getDiscussions",
+      "unrelated_branch": null,
+      "witness_test": "src/features/discussions/__tests__/discussion-count.test.tsx",
+      "description": "DiscussionCount -> useDiscussions -> getDiscussionsQueryOptions -> getDiscussions reaches limit=5 body change 3 hops away"
+    },
+    {
+      "id": "scoped_uncertain",
+      "category": "scoped_uncertain",
+      "left": "work/default-def",
+      "right": "work/uncertain-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "uncertain",
+      "expected_target_substring": "use-disclosure.ts",
+      "unrelated_branch": "work/unrelated",
+      "witness_test": "src/features/discussions/__tests__/dynamic-preview.test.tsx",
+      "description": "useDynamicPreview invokes computed disclosure[name]() against useDisclosure edit without poisoning work/unrelated"
+    },
+    {
+      "id": "query_key_contract",
+      "category": "query_key_contract",
+      "left": "work/query-def",
+      "right": "work/query-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "contract",
+      "expected_target_substring": "query_key:*:discussions",
+      "unrelated_branch": null,
+      "witness_test": "src/features/discussions/__tests__/refresh-discussions.test.ts",
+      "description": "getDiscussionsQueryOptions queryKey renames ['discussions'] to ['discussion-list'] while refreshDiscussions invalidates ['discussions']"
+    },
+    {
+      "id": "control_explicit_arg",
+      "category": "control_explicit_arg",
+      "left": "work/default-def",
+      "right": "work/explicit-arg",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "src/features/discussions/__tests__/explicit-preview.test.tsx",
+      "description": "useExplicitPreview passes explicit false to useDisclosure and is unaffected by default change"
+    },
+    {
+      "id": "control_additive_optional",
+      "category": "control_additive_optional",
+      "left": "work/additive-def",
+      "right": "work/additive-use",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "src/features/discussions/__tests__/discussion-title-badge.test.tsx",
+      "description": "Adding optional subtitle?: string to Discussion does not affect DiscussionTitleBadge reading title and body"
+    },
+    {
+      "id": "control_sibling_route",
+      "category": "control_sibling_route",
+      "left": "work/sibling-route-def",
+      "right": "work/sibling-route-use",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "src/features/discussions/__tests__/fetch-discussions-page.test.ts",
+      "description": "Adding sibling GET /discussions/stats MSW handler does not break GET /discussions consumer"
+    },
+    {
+      "id": "control_unrelated",
+      "category": "control_unrelated",
+      "left": "work/behav-def",
+      "right": "work/unrelated",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "src/components/seo/__tests__/head.test.tsx",
+      "description": "Disjoint Head defaultTitle edit has no semantic interaction with formatDate edit"
+    }
+  ],
+  "queue_scenarios": [
+    {
+      "id": "safe_parallel_wave",
+      "refs": [
+        "work/explicit-arg",
+        "work/additive-use",
+        "work/sibling-route-def",
+        "work/sibling-route-use",
+        "work/unrelated"
+      ],
+      "expected_held": [],
+      "expected_parallel_refs": [
+        "work/explicit-arg",
+        "work/additive-use",
+        "work/sibling-route-def",
+        "work/sibling-route-use",
+        "work/unrelated"
+      ]
+    },
+    {
+      "id": "mixed_collision_queue",
+      "refs": [
+        "work/default-def",
+        "work/default-use",
+        "work/route-def",
+        "work/route-use",
+        "work/behav-def",
+        "work/behav-use",
+        "work/explicit-arg",
+        "work/unrelated"
+      ],
+      "expected_held": [
+        "work/route-use"
+      ],
+      "expected_parallel_refs": [
+        "work/default-def",
+        "work/route-def",
+        "work/behav-def",
+        "work/explicit-arg",
+        "work/unrelated"
+      ],
+      "expected_serialized_refs": [
+        "work/behav-use",
+        "work/default-use"
+      ]
+    }
+  ],
+  "gate_scenarios": [
+    {
+      "id": "stale_block_with_ticket",
+      "kind": "stale_block",
+      "main_ref": "work/route-def",
+      "candidate_ref": "work/route-use",
+      "peers": [],
+      "pair_holds": "block",
+      "expected_decision": "block",
+      "expected_held_by": [
+        "main"
+      ],
+      "expected_wait_for": [],
+      "expected_reason_substring": "route:http:app:GET/discussions"
+    },
+    {
+      "id": "pair_wait_mode",
+      "kind": "pair_wait",
+      "main_ref": "main",
+      "candidate_ref": "work/route-use",
+      "peers": [
+        {
+          "id": "pr-route-def",
+          "ref": "work/route-def",
+          "status": "submitted"
+        }
+      ],
+      "pair_holds": "wait",
+      "expected_decision": "defer",
+      "expected_held_by": [
+        "PR 1"
+      ],
+      "expected_wait_for": [
+        1
+      ]
+    },
+    {
+      "id": "parallel_allow",
+      "kind": "parallel_allow",
+      "main_ref": "main",
+      "candidate_ref": "work/explicit-arg",
+      "peers": [
+        {
+          "id": "pr-unrelated",
+          "ref": "work/unrelated",
+          "status": "submitted"
+        }
+      ],
+      "pair_holds": "block",
+      "expected_decision": "allow",
+      "expected_held_by": [],
+      "expected_wait_for": []
+    }
+  ]
+}

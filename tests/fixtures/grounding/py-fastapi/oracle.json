@@ -1,0 +1,288 @@
+{
+  "schema_version": "grounding-oracle/1",
+  "stack": "py-fastapi",
+  "app": "fastapi/full-stack-fastapi-template",
+  "license": "MIT",
+  "base_sha": "f530110bebe9ca825e40a3911cefbf1b532425d2",
+  "branches": {
+    "work/default-def": "Default: read_items limit default 100 -> 10",
+    "work/default-use": "Default consumer: /items/summary/count omits limit; expects 15 of 15",
+    "work/explicit-arg": "Control explicit arg: count_items_explicit passes limit=100 explicitly",
+    "work/iface-def": "Interface: crud.create_item renames keyword param owner_id -> creator_id",
+    "work/iface-use": "Interface consumer: seed_item calls crud.create_item(..., owner_id=...)",
+    "work/reqfield-def": "Required model field: ItemBase adds required category field",
+    "work/reqfield-use": "Required field consumer: constructs ItemCreate(title=..., description=...) without category",
+    "work/wire-def": "Wire contract: ItemPublic.description serialization_alias='summary'",
+    "work/wire-use": "Wire consumer: reads model_dump(by_alias=True)['data'][i]['description']",
+    "work/route-def": "Route contract: move POST /api/v1/login/test-token -> /api/v1/login/verify-token",
+    "work/route-use": "Route consumer: calls POST /api/v1/login/test-token",
+    "work/behav-def": "Behaviour: generate_password_reset_token lowercases sub claim",
+    "work/behav-use": "Behaviour direct consumer: resets password for mixed-case email via direct token call",
+    "work/indirect-use": "Behaviour indirect consumer: calls recover_password_html_content which calls generate_password_reset_token",
+    "work/uncertain-use": "Scoped uncertainty: dynamic getattr(app.utils, fn_name) calling reset token helper",
+    "work/additive-def": "Additive optional: adds optional nickname field to UserBase",
+    "work/additive-use": "Control additive optional: constructs UserCreate and reads existing UserPublic fields",
+    "work/sibling-route-def": "Control sibling route: adds GET /api/v1/items/stats/health on items router",
+    "work/sibling-route-use": "Control sibling route consumer: calls existing POST/GET /api/v1/items/",
+    "work/unrelated": "Control unrelated: adds formatting helper module and health-check witness"
+  },
+  "cases": [
+    {
+      "id": "default_collision",
+      "category": "default_collision",
+      "left": "work/default-def",
+      "right": "work/default-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "default",
+      "expected_target_substring": "read_items",
+      "unrelated_branch": null,
+      "witness_test": "tests_witness/test_default_use.py",
+      "description": "read_items limit default shrinks from 100 to 10 while /items/summary/count omits limit and expects 15 items"
+    },
+    {
+      "id": "interface_break",
+      "category": "interface_break",
+      "left": "work/iface-def",
+      "right": "work/iface-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "interface",
+      "expected_target_substring": "create_item",
+      "unrelated_branch": null,
+      "witness_test": "tests_witness/test_iface_use.py",
+      "description": "crud.create_item renames keyword-only parameter owner_id to creator_id while seed_item passes owner_id="
+    },
+    {
+      "id": "required_model_field",
+      "category": "required_model_field",
+      "left": "work/reqfield-def",
+      "right": "work/reqfield-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "interface",
+      "expected_target_substring": "ItemBase",
+      "unrelated_branch": null,
+      "witness_test": "tests_witness/test_reqfield_use.py",
+      "description": "ItemBase gains required category field while build_starter_item constructs ItemCreate without category"
+    },
+    {
+      "id": "wire_contract",
+      "category": "wire_contract",
+      "left": "work/wire-def",
+      "right": "work/wire-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "contract",
+      "expected_target_substring": "wire_field:py:backend/app/models.py#ItemPublic@alias:description",
+      "unrelated_branch": null,
+      "witness_test": "tests_witness/test_wire_use.py",
+      "description": "ItemPublic.description sets serialization_alias='summary' while consumer reads model_dump(by_alias=True)['data'][i]['description']"
+    },
+    {
+      "id": "route_contract",
+      "category": "route_contract",
+      "left": "work/route-def",
+      "right": "work/route-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "contract",
+      "expected_target_substring": "route:http:app:POST/api/v1/login/test-token",
+      "unrelated_branch": null,
+      "witness_test": "tests_witness/test_route_use.py",
+      "description": "POST /api/v1/login/test-token moves to /api/v1/login/verify-token while consumer calls /api/v1/login/test-token"
+    },
+    {
+      "id": "behaviour_direct",
+      "category": "behaviour_direct",
+      "left": "work/behav-def",
+      "right": "work/behav-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "behaviour",
+      "expected_target_substring": "generate_password_reset_token",
+      "unrelated_branch": null,
+      "witness_test": "tests_witness/test_behav_use.py",
+      "description": "generate_password_reset_token lowercases sub claim while direct caller resets password for mixed-case email Serialized, not held: a changed function body met by a new direct call is not proof (policy (b), 2026-12-17)."
+    },
+    {
+      "id": "behaviour_indirect",
+      "category": "behaviour_indirect",
+      "left": "work/behav-def",
+      "right": "work/indirect-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "uncertain",
+      "expected_target_substring": "generate_password_reset_token",
+      "unrelated_branch": null,
+      "witness_test": "tests_witness/test_indirect_use.py",
+      "description": "Consumer calls recover_password_html_content which indirectly calls generate_password_reset_token whose body changed"
+    },
+    {
+      "id": "scoped_uncertain",
+      "category": "scoped_uncertain",
+      "left": "work/behav-def",
+      "right": "work/uncertain-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "uncertain",
+      "expected_target_substring": "utils.py#*",
+      "unrelated_branch": "work/unrelated",
+      "witness_test": "tests_witness/test_uncertain_use.py",
+      "description": "Consumer uses dynamic getattr(app.utils, fn_name) against generate_password_reset_token edit without poisoning work/unrelated"
+    },
+    {
+      "id": "control_explicit_arg",
+      "category": "control_explicit_arg",
+      "left": "work/default-def",
+      "right": "work/explicit-arg",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "tests_witness/test_explicit_arg.py",
+      "description": "count_items_explicit passes explicit limit=100 to read_items and is unaffected by default change"
+    },
+    {
+      "id": "control_additive_optional",
+      "category": "control_additive_optional",
+      "left": "work/additive-def",
+      "right": "work/additive-use",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "tests_witness/test_additive_use.py",
+      "description": "Adding optional nickname field to UserBase does not break UserCreate construction or existing UserPublic fields"
+    },
+    {
+      "id": "control_sibling_route",
+      "category": "control_sibling_route",
+      "left": "work/sibling-route-def",
+      "right": "work/sibling-route-use",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "tests_witness/test_sibling_route_use.py",
+      "description": "Adding sibling GET /api/v1/items/stats/health on items router does not break POST/GET /api/v1/items/ consumer"
+    },
+    {
+      "id": "control_unrelated",
+      "category": "control_unrelated",
+      "left": "work/behav-def",
+      "right": "work/unrelated",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "tests_witness/test_unrelated.py",
+      "description": "Disjoint formatting helper and health-check witness have no semantic interaction with utils/generate_password_reset_token edit"
+    }
+  ],
+  "queue_scenarios": [
+    {
+      "id": "safe_parallel_wave",
+      "refs": [
+        "work/explicit-arg",
+        "work/additive-use",
+        "work/sibling-route-def",
+        "work/sibling-route-use",
+        "work/unrelated"
+      ],
+      "expected_held": [],
+      "expected_parallel_refs": [
+        "work/explicit-arg",
+        "work/additive-use",
+        "work/sibling-route-def",
+        "work/sibling-route-use",
+        "work/unrelated"
+      ]
+    },
+    {
+      "id": "mixed_collision_queue",
+      "refs": [
+        "work/default-def",
+        "work/default-use",
+        "work/wire-def",
+        "work/wire-use",
+        "work/route-def",
+        "work/route-use",
+        "work/explicit-arg",
+        "work/unrelated"
+      ],
+      "expected_held": [
+        "work/wire-use",
+        "work/route-use"
+      ],
+      "expected_parallel_refs": [
+        "work/default-def",
+        "work/wire-def",
+        "work/route-def",
+        "work/explicit-arg",
+        "work/unrelated"
+      ],
+      "expected_serialized_refs": [
+        "work/default-use"
+      ]
+    }
+  ],
+  "gate_scenarios": [
+    {
+      "id": "stale_block_with_ticket",
+      "kind": "stale_block",
+      "main_ref": "work/route-def",
+      "candidate_ref": "work/route-use",
+      "peers": [],
+      "pair_holds": "block",
+      "expected_decision": "block",
+      "expected_held_by": [
+        "main"
+      ],
+      "expected_wait_for": [],
+      "expected_reason_substring": "route:http:app:POST/api/v1/login/test-token"
+    },
+    {
+      "id": "pair_wait_mode",
+      "kind": "pair_wait",
+      "main_ref": "main",
+      "candidate_ref": "work/route-use",
+      "peers": [
+        {
+          "id": "pr-route-def",
+          "ref": "work/route-def",
+          "status": "submitted"
+        }
+      ],
+      "pair_holds": "wait",
+      "expected_decision": "defer",
+      "expected_held_by": [
+        "PR 1"
+      ],
+      "expected_wait_for": [
+        1
+      ]
+    },
+    {
+      "id": "parallel_allow",
+      "kind": "parallel_allow",
+      "main_ref": "main",
+      "candidate_ref": "work/explicit-arg",
+      "peers": [
+        {
+          "id": "pr-unrelated",
+          "ref": "work/unrelated",
+          "status": "submitted"
+        }
+      ],
+      "pair_holds": "block",
+      "expected_decision": "allow",
+      "expected_held_by": [],
+      "expected_wait_for": []
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "stack": "py-fastapi",
+  "upstream": "https://github.com/fastapi/full-stack-fastapi-template",
+  "upstream_commit": "f8c6c147b12bb1c4d3253cc1b06f8b5ef81b10dd",
+  "license": "MIT",
+  "base_sha": "f530110bebe9ca825e40a3911cefbf1b532425d2",
+  "base": "pinned base commit of fastapi/full-stack-fastapi-template from tests/fixtures/replays/python-evidence.tar.gz",
+  "branches": "generated deterministically by make_branches.py (fixed author/committer, monotonic timestamps, no signing)",
+  "python_version": "3.14",
+  "pyright_pin": "1.1.414"
+}

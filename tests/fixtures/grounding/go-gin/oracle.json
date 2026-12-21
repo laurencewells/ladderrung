@@ -1,0 +1,300 @@
+{
+  "schema_version": "grounding-oracle/1",
+  "stack": "go-gin",
+  "app": "gothinkster/golang-gin-realworld-example-app",
+  "license": "MIT",
+  "base_sha": "2a0a1f23cdabb98ee0afbe9c2019aeb9b404acfe",
+  "branches": {
+    "work/default-def": "Default: FindManyArticle fallback page size 20 -> 10",
+    "work/default-use": "Default consumer: LatestArticles passes empty limit and expects 15 articles",
+    "work/explicit-arg": "Control explicit arg: RecentArticles passes explicit limit",
+    "work/iface-def": "Interface: BatchGetFavoriteCounts returns (map[uint]uint, error)",
+    "work/iface-use": "Interface consumer: TotalFavorites calls BatchGetFavoriteCounts with single return",
+    "work/wire-def": "Wire contract: JSON tag favoritesCount -> favorites_count",
+    "work/wire-use": "Wire consumer: decodes article.favoritesCount from create response",
+    "work/route-def": "Route contract: move /api/tags -> /api/tag-list",
+    "work/route-use": "Route consumer: calls GET /api/tags",
+    "work/uncertain-use": "Scoped uncertainty: dynamic request URL via helper without static slash",
+    "work/behav-def": "Behaviour: makeUniqueSlug duplicate numbering -2 -> -1",
+    "work/behav-use": "Behaviour direct consumer: asserts third duplicate slug gets -3",
+    "work/indirect-use": "Behaviour indirect consumer: calls ArticleCreate handler which calls makeUniqueSlug",
+    "work/additive-def": "Additive optional: adds optional Subtitle field and Summary method on ArticleModel",
+    "work/additive-use": "Control additive optional: keyed ArticleModel construction without Subtitle",
+    "work/sibling-route-def": "Control sibling route: adds GET /api/articles/health in articles/routers.go",
+    "work/sibling-route-use": "Control sibling route consumer: mounts ArticlesRegister and calls GET /api/articles/feed",
+    "work/unrelated": "Control unrelated: adds FormatUsernameHandle helper and test in users package",
+    "work/anon-def": "Control anon struct trap: adds optional Summary field inside ArticleUpdateValidator.Article",
+    "work/anon-use": "Control anon struct consumer: uses ArticleUpdateValidator.Article.Title without touching Summary"
+  },
+  "cases": [
+    {
+      "id": "default_collision",
+      "category": "default_collision",
+      "left": "work/default-def",
+      "right": "work/default-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "default",
+      "expected_target_substring": "FindManyArticle",
+      "unrelated_branch": null,
+      "witness_test": "./articles::^TestLatestArticlesUsesDefaultPageSize$",
+      "left_witness_test": "./articles::^TestFindManyArticle$",
+      "description": "FindManyArticle fallback page size shrinks from 20 to 10 while LatestArticles passes empty limit and expects 15 articles"
+    },
+    {
+      "id": "interface_break",
+      "category": "interface_break",
+      "left": "work/iface-def",
+      "right": "work/iface-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "interface",
+      "expected_target_substring": "BatchGetFavoriteCounts",
+      "unrelated_branch": null,
+      "witness_test": "./articles::^TestTotalFavoritesOfNoArticlesIsZero$",
+      "left_witness_test": "./articles::^TestBatchGetFavoriteCountsEmpty$",
+      "description": "BatchGetFavoriteCounts changes return signature to (map[uint]uint, error) while TotalFavorites expects single value"
+    },
+    {
+      "id": "wire_contract",
+      "category": "wire_contract",
+      "left": "work/wire-def",
+      "right": "work/wire-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "contract",
+      "expected_target_substring": "wire_field:go:json:favoritescount",
+      "unrelated_branch": null,
+      "witness_test": "./articles::^TestNewArticleStartsWithZeroFavorites$",
+      "left_witness_test": "./articles::^TestArticleRouters$",
+      "description": "Article serializer renames JSON tag favoritesCount to favorites_count while consumer decodes favoritesCount"
+    },
+    {
+      "id": "route_contract",
+      "category": "route_contract",
+      "left": "work/route-def",
+      "right": "work/route-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "contract",
+      "expected_target_substring": "route:http:app:GET/api/tags",
+      "unrelated_branch": null,
+      "witness_test": "./articles::^TestTagListEndpointReturnsTagsArray$",
+      "left_witness_test": "./articles::^TestArticleRouters$",
+      "description": "Tag list route prefix moves from /api/tags to /api/tag-list while consumer calls GET /api/tags"
+    },
+    {
+      "id": "behaviour_direct",
+      "category": "behaviour_direct",
+      "left": "work/behav-def",
+      "right": "work/behav-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "behaviour",
+      "expected_target_substring": "makeUniqueSlug",
+      "unrelated_branch": null,
+      "witness_test": "./articles::^TestThirdDuplicateSlugIsNumberedThree$",
+      "left_witness_test": "./articles::^TestArticleCreateDuplicateTitleSlugSuffix$",
+      "description": "makeUniqueSlug duplicate numbering changes from -2 to -1 while direct caller expects third duplicate to get -3 Serialized, not held: a changed function body met by a new direct call is not proof (policy (b), 2026-12-17)."
+    },
+    {
+      "id": "behaviour_indirect",
+      "category": "behaviour_indirect",
+      "left": "work/behav-def",
+      "right": "work/indirect-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "uncertain",
+      "expected_target_substring": "makeUniqueSlug",
+      "unrelated_branch": null,
+      "witness_test": "./articles::^TestArticleCreateIndirectlyAssignsSecondDuplicateSlug$",
+      "left_witness_test": "./articles::^TestArticleCreateDuplicateTitleSlugSuffix$",
+      "description": "Consumer calls ArticleCreate handler which indirectly calls makeUniqueSlug whose body changed"
+    },
+    {
+      "id": "scoped_uncertain",
+      "category": "scoped_uncertain",
+      "left": "work/route-def",
+      "right": "work/uncertain-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "uncertain",
+      "expected_target_substring": "tags_dynamic_test.go",
+      "unrelated_branch": "work/unrelated",
+      "witness_test": "./articles::^TestDynamicTagsEndpointReturnsTagsArray$",
+      "left_witness_test": "./articles::^TestArticleRouters$",
+      "description": "Consumer uses dynamic URL helper without static slash against moved /api/tags route without poisoning work/unrelated"
+    },
+    {
+      "id": "control_explicit_arg",
+      "category": "control_explicit_arg",
+      "left": "work/default-def",
+      "right": "work/explicit-arg",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "./articles::^TestRecentArticlesHonoursLimit$",
+      "left_witness_test": "./articles::^TestFindManyArticle$",
+      "description": "RecentArticles passes explicit non-zero limit to FindManyArticle and is unaffected by fallback change"
+    },
+    {
+      "id": "control_additive_optional",
+      "category": "control_additive_optional",
+      "left": "work/additive-def",
+      "right": "work/additive-use",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "./articles::^TestKeyedArticleModelConstructsCleanly$",
+      "left_witness_test": "./articles::^TestArticleModel$",
+      "description": "Adding optional Subtitle field and Summary method on ArticleModel does not break keyed struct construction"
+    },
+    {
+      "id": "control_sibling_route",
+      "category": "control_sibling_route",
+      "left": "work/sibling-route-def",
+      "right": "work/sibling-route-use",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "./articles::^TestArticlesFeedExistingRouteReturnsOK$",
+      "left_witness_test": "./articles::^TestArticleRouters$",
+      "description": "Adding sibling GET /api/articles/health in ArticlesRegister does not break existing GET /api/articles/feed consumer"
+    },
+    {
+      "id": "control_unrelated",
+      "category": "control_unrelated",
+      "left": "work/behav-def",
+      "right": "work/unrelated",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "./users::^TestFormatUsernameHandle$",
+      "left_witness_test": "./articles::^TestArticleCreateDuplicateTitleSlugSuffix$",
+      "description": "Disjoint helper and test in users package has no semantic interaction with articles/makeUniqueSlug edit"
+    },
+    {
+      "id": "control_anon_struct_field",
+      "category": "control_anon_struct_field",
+      "left": "work/anon-def",
+      "right": "work/anon-use",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "./articles::^TestArticleUpdateTitleOnlyUsesValidator$",
+      "left_witness_test": "./articles::^TestArticleUpdateTagListSemantics$",
+      "description": "Adding optional Summary field inside anonymous ArticleUpdateValidator.Article struct does not break Title consumer"
+    }
+  ],
+  "queue_scenarios": [
+    {
+      "id": "safe_parallel_wave",
+      "refs": [
+        "work/explicit-arg",
+        "work/additive-use",
+        "work/sibling-route-use",
+        "work/unrelated",
+        "work/anon-use"
+      ],
+      "expected_held": [],
+      "expected_parallel_refs": [
+        "work/explicit-arg",
+        "work/additive-use",
+        "work/sibling-route-use",
+        "work/unrelated",
+        "work/anon-use"
+      ]
+    },
+    {
+      "id": "mixed_collision_queue",
+      "refs": [
+        "work/default-def",
+        "work/default-use",
+        "work/wire-def",
+        "work/wire-use",
+        "work/route-def",
+        "work/route-use",
+        "work/explicit-arg",
+        "work/unrelated"
+      ],
+      "expected_held": [
+        "work/wire-use",
+        "work/route-use"
+      ],
+      "expected_parallel_refs": [
+        "work/default-def",
+        "work/wire-def",
+        "work/route-def",
+        "work/explicit-arg",
+        "work/unrelated"
+      ],
+      "expected_serialized_refs": [
+        "work/default-use"
+      ]
+    }
+  ],
+  "gate_scenarios": [
+    {
+      "id": "stale_block_with_ticket",
+      "kind": "stale_block",
+      "main_ref": "work/route-def",
+      "candidate_ref": "work/route-use",
+      "peers": [],
+      "pair_holds": "block",
+      "expected_decision": "block",
+      "expected_held_by": [
+        "main"
+      ],
+      "expected_wait_for": [],
+      "expected_reason_substring": "route:http:app:GET/api/tags"
+    },
+    {
+      "id": "pair_wait_mode",
+      "kind": "pair_wait",
+      "main_ref": "main",
+      "candidate_ref": "work/route-use",
+      "peers": [
+        {
+          "id": "pr-route-def",
+          "ref": "work/route-def",
+          "status": "submitted"
+        }
+      ],
+      "pair_holds": "wait",
+      "expected_decision": "defer",
+      "expected_held_by": [
+        "PR 1"
+      ],
+      "expected_wait_for": [
+        1
+      ]
+    },
+    {
+      "id": "parallel_allow",
+      "kind": "parallel_allow",
+      "main_ref": "main",
+      "candidate_ref": "work/explicit-arg",
+      "peers": [
+        {
+          "id": "pr-unrelated",
+          "ref": "work/unrelated",
+          "status": "submitted"
+        }
+      ],
+      "pair_holds": "block",
+      "expected_decision": "allow",
+      "expected_held_by": [],
+      "expected_wait_for": []
+    }
+  ]
+}
