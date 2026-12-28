@@ -24,7 +24,11 @@
     "work/sibling-route-use": "Control sibling route consumer: mounts ArticlesRegister and calls GET /api/articles/feed",
     "work/unrelated": "Control unrelated: adds FormatUsernameHandle helper and test in users package",
     "work/anon-def": "Control anon struct trap: adds optional Summary field inside ArticleUpdateValidator.Article",
-    "work/anon-use": "Control anon struct consumer: uses ArticleUpdateValidator.Article.Title without touching Summary"
+    "work/anon-use": "Control anon struct consumer: uses ArticleUpdateValidator.Article.Title without touching Summary",
+    "work/http-page-size-use": "HTTP behaviour consumer: expects GET /api/articles to return 15 of 15 articles",
+    "work/helper-url-use": "Route consumer: calls GET /api/tags through a request helper",
+    "work/helper-url-other": "Control other route: calls GET /api/articles through a request helper",
+    "work/register-use": "Control route registration: a test calls ArticlesRegister to build its own router"
   },
   "cases": [
     {
@@ -194,6 +198,62 @@
       "witness_test": "./articles::^TestArticleUpdateTitleOnlyUsesValidator$",
       "left_witness_test": "./articles::^TestArticleUpdateTagListSemantics$",
       "description": "Adding optional Summary field inside anonymous ArticleUpdateValidator.Article struct does not break Title consumer"
+    },
+    {
+      "id": "route_through_helper",
+      "category": "route_through_helper",
+      "left": "work/route-def",
+      "right": "work/helper-url-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "contract",
+      "expected_target_substring": "route:http:app:GET/api/tags",
+      "unrelated_branch": null,
+      "witness_test": "./articles::^TestTagsAnswerThroughHelper$",
+      "description": "The tags route moves while a test calls the old path through a request helper",
+      "learned_from": "PR 97's triage: a request URL held in a variable or passed to a helper was the top reason safe merges waited"
+    },
+    {
+      "id": "behaviour_over_http",
+      "category": "behaviour_over_http",
+      "left": "work/default-def",
+      "right": "work/http-page-size-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "behaviour",
+      "expected_target_substring": "rticle",
+      "unrelated_branch": null,
+      "witness_test": "./articles::^TestArticleListShowsFifteenArticles$",
+      "description": "The article page size drops from 20 to 10 while a test expects GET /api/articles to list 15; the two meet only through the route",
+      "learned_from": "Rust trial 2026-12-21 pair C01/F01: article page size 20 -> 10"
+    },
+    {
+      "id": "control_other_route_through_helper",
+      "category": "control_other_route_through_helper",
+      "left": "work/route-def",
+      "right": "work/helper-url-other",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "./articles::^TestArticlesAnswerThroughHelper$",
+      "description": "The tags route moves while a test calls GET /api/articles through a request helper",
+      "learned_from": "PR 97's triage: a request URL held in a variable or passed to a helper was the top reason safe merges waited"
+    },
+    {
+      "id": "control_route_registration",
+      "category": "control_route_registration",
+      "left": "work/sibling-route-def",
+      "right": "work/register-use",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "./articles::^TestFeedNeedsALogin$",
+      "description": "A route is added inside ArticlesRegister while a test calls ArticlesRegister for a different route",
+      "learned_from": "Go run C 2026-12-13: 9 false holds on functions that only register routes"
     }
   ],
   "queue_scenarios": [

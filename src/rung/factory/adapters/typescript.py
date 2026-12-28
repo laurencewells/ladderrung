@@ -5,9 +5,10 @@ from __future__ import annotations
 import collections
 import json
 import os
+import posixpath
 import subprocess
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import IO, Any, cast
 
@@ -23,10 +24,12 @@ from rung.factory.ir import (
     Span,
     Symbol,
     Uncertainty,
+    ValueFact,
     _contract_from_dict,
     _reference_from_dict,
     _symbol_from_dict,
     _uncertainty_from_dict,
+    _value_fact_from_dict,
 )
 
 _WORKER_SCRIPT = Path(__file__).with_name("ts_worker.mjs")
@@ -36,7 +39,7 @@ _TS_CHECKED_EXTS = (".ts", ".tsx", ".mts", ".cts")
 _LOCKFILE_NAMES = frozenset({"package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml"})
 # Bumped whenever the worker's emitted facts change, so warm external caches never serve graphs written
 # by an older worker (for example graphs without route contracts, which would hide route moves).
-_TS_FACTS_REV = "routes5-wire1-fetch-helpers-objmembers3"
+_TS_FACTS_REV = "routes5-wire1-fetch-helpers-objmembers3-values3"
 
 
 def _is_valid_ts_lib_path(candidate: Path) -> bool:
@@ -130,6 +133,43 @@ def _decode_source_blob(raw: bytes) -> str | None:
     if b"\x00" in raw:
         return None
     return raw.decode("utf-8", errors="replace")
+
+
+def _imported_file_hash(blobs: Mapping[str, bytes], importer: str, spec: str) -> str:
+    """Hash of the contents of a file that isn't code. A path alias (`@/a.json`) isn't resolved: every file it may
+    mean counts."""
+    if spec.startswith("."):
+        paths = [posixpath.normpath(posixpath.join(posixpath.dirname(importer), spec))]
+    else:
+        tail = spec.split("/", 1)[-1]
+        paths = [p for p in blobs if p == tail or p.endswith(f"/{tail}")]
+    return sha(enc("files/1", spec, *[part for p in sorted(paths) for part in (p, sha(blobs.get(p, b"")))]))
+
+
+def _name_file_contents(raw: Any, hashes: Mapping[str, str]) -> None:
+    """Put each file's hash in place of the `file:` mark the worker left in an expression."""
+    todo = [raw]
+    while todo:
+        item = todo.pop()
+        if isinstance(item, dict):
+            todo.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            if isinstance(item, list) and len(item) > 1 and item[0] == "opaque" and item[1] in hashes:
+                item[1] = hashes[item[1]]
+            todo.extend(item)
+
+
+def _value_facts(raw: Sequence[Any], rel_path: str) -> tuple[ValueFact, ...]:
+    """A file's value facts. A symbol with one that is malformed gets none, so it counts as code that can't be read:
+    a reader's mistake never fails the whole extraction."""
+    facts: list[ValueFact] = []
+    bad: set[object] = set()
+    for idx, item in enumerate(raw):
+        try:
+            facts.append(_value_fact_from_dict(item, f"{rel_path}.values[{idx}]"))
+        except (TypeError, ValueError):
+            bad.add(item.get("owner_id") if isinstance(item, dict) else None)
+    return tuple(f for f in facts if f.owner_id not in bad)
 
 
 def _pick_tsconfig_path(virtual_files: dict[str, str]) -> str | None:
@@ -513,6 +553,10 @@ class TypeScriptAdapter:
             raw_bytes = blobs.get(rel_path, b"")
             blob_sha = sha(raw_bytes)
             payload = raw_results.get(rel_path, {})
+            if payload.get("value_files"):
+                hashes = {f"file:{spec}": _imported_file_hash(blobs, rel_path, spec) for spec in payload["value_files"]}
+                _name_file_contents(payload.get("values", ()), hashes)
+                _name_file_contents(payload.get("references", ()), hashes)
 
             symbols: tuple[Symbol, ...] = tuple(
                 _symbol_from_dict(item, f"{rel_path}.symbols[{idx}]")
@@ -556,6 +600,7 @@ class TypeScriptAdapter:
                 references=references,
                 contracts=contracts,
                 uncertainties=tuple(uncertainties_list),
+                values=_value_facts(payload.get("values", ()), rel_path),
             )
 
         return CommitGraph(

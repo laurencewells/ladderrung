@@ -1,6 +1,6 @@
 [project]
 name = "rung"
-version = "0.3.1"
+version = "0.4.0"
 description = "Rung + Ladder: a compiler-aware pre-merge gate and merge queue for parallel AI coding agents"
 readme = "README.md"
 authors = [

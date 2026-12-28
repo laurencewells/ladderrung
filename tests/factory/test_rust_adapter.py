@@ -2153,12 +2153,12 @@ def test_warm_incremental_rust_extraction_matches_cold_extraction_exactly(
     warm_graphs: list[str] = []
     dirty_seen: list[frozenset[str] | None] = []
     with RustAdapter(root) as warm:
-        assert warm._tool_version().endswith("+facts=rs-facts-9")
+        assert warm._tool_version().endswith("+facts=rs-facts-10")
         base_env = warm.env_hash(root, base)
         monkeypatch.setattr(rust_mod, "_RUST_FACTS_REV", "rs-facts-probe")
         with RustAdapter(root) as probe:
             assert probe.env_hash(root, base) != base_env  # the facts rev is part of `env_hash` itself
-        monkeypatch.setattr(rust_mod, "_RUST_FACTS_REV", "rs-facts-9")
+        monkeypatch.setattr(rust_mod, "_RUST_FACTS_REV", "rs-facts-10")
         for commit in order:
             graph = warm.extract(root, commit)
             assert graph.env_hash == warm.env_hash(root, commit)
@@ -2277,7 +2277,9 @@ def _hide_rust_analyzer(mp: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from rung.factory.adapters import rust_analyzer_lsp
 
     mp.delenv("RUNG_RUST_ANALYZER", raising=False)
-    kept = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p and not (Path(p) / "rust-analyzer").exists()]
+    names = ("rust-analyzer", "rust-analyzer.exe")
+    dirs = [Path(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    kept = [str(d) for d in dirs if not any((d / name).exists() for name in names)]
     mp.setenv("PATH", os.pathsep.join(kept))
     mp.setattr(rust_analyzer_lsp, "_cargo_bin_dir", lambda: tmp_path / "no-cargo-home" / "bin")
 

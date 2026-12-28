@@ -26,7 +26,13 @@
     "work/sibling-route-use": "Control sibling route consumer: test calls the existing GET /status",
     "work/unrelated": "Control unrelated: adds to_rfc3339_millis date helper and test in common/date.rs",
     "work/wire-envelope-def": "Wire contract (cross-file): src/errors.rs error envelope key message -> detail",
-    "work/wire-envelope-use": "Wire consumer (cross-file): GET /v1/cats/42 without a token reads the error body's message field"
+    "work/wire-envelope-use": "Wire consumer (cross-file): GET /v1/cats/42 without a token reads the error body's message field",
+    "work/page-size-def": "Changed constant: a page holds 20 rows unless the caller says otherwise, not 100",
+    "work/error-text-def": "Error text: an unknown route answers 'Resource not found' instead of 'Not found'",
+    "work/page-size-use": "Changed constant consumer: expects a page of 100 rows when no limit is given",
+    "work/error-text-use": "Error text consumer: recognises an unknown route by the message 'Not found'",
+    "work/helper-url-use": "Route consumer: calls GET /status through a request helper",
+    "work/helper-url-other": "Control other route: calls GET /v1/cats through a request helper"
   },
   "cases": [
     {
@@ -210,6 +216,62 @@
       "witness_test": "date_format::formats_dates_as_rfc3339_millis",
       "left_witness_test": "claims_lifetime::claims_expire_after_seven_days",
       "description": "A disjoint date formatting helper and test in common/date.rs have no semantic interaction with the Claims::new edit"
+    },
+    {
+      "id": "route_through_helper",
+      "category": "route_through_helper",
+      "left": "work/route-def",
+      "right": "work/helper-url-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "contract",
+      "expected_target_substring": "route:http:app:GET/status",
+      "unrelated_branch": null,
+      "witness_test": "status_helper::status_answers_through_the_helper",
+      "description": "GET /status moves while a test calls the old path through a request helper",
+      "learned_from": "PR 93 and the Rust trial: 13 of 45 gate calls were unsure because test helpers build the path"
+    },
+    {
+      "id": "changed_constant",
+      "category": "changed_constant",
+      "left": "work/page-size-def",
+      "right": "work/page-size-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "behaviour",
+      "expected_target_substring": "limit",
+      "unrelated_branch": null,
+      "witness_test": "default_page::a_page_holds_a_hundred_rows_by_default",
+      "description": "DEFAULT_LIMIT goes from 100 to 20 while the consumer relies on Pagination's default",
+      "learned_from": "Rust trial 2026-12-21, pair C01/F01: page size changed under another task"
+    },
+    {
+      "id": "error_text",
+      "category": "error_text",
+      "left": "work/error-text-def",
+      "right": "work/error-text-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "behaviour",
+      "expected_target_substring": "NotFound",
+      "unrelated_branch": null,
+      "witness_test": "unknown_route_message::unknown_route_says_not_found",
+      "description": "The message for an unknown route changes while a client compares it with 'Not found'",
+      "learned_from": "Rust trial 2026-12-21, C08/F08: tasks disagreed on how a refusal is reported"
+    },
+    {
+      "id": "control_other_route_through_helper",
+      "category": "control_other_route_through_helper",
+      "left": "work/route-def",
+      "right": "work/helper-url-other",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "cats_helper::cats_need_a_login_through_the_helper",
+      "description": "GET /status moves while a test calls GET /v1/cats through a request helper",
+      "learned_from": "PR 93 and the Rust trial: 13 of 45 gate calls were unsure because test helpers build the path"
     }
   ],
   "queue_scenarios": [

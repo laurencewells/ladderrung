@@ -2,7 +2,7 @@
 
 A change that breaks the merge (a parameter retyped) is held, and the RepairTicket carries the compiler's diagnostic.
 A signature change the other branch's new code still compiles against (a widened parameter type) is
-`interface_unconfirmed`: never held, it goes to serialized verification (Larry, 2026-12-19: zero false holds; the
+`interface_unconfirmed`: never held, it goes to serialized verification (policy, 2026-12-19: zero false holds; the
 2026-12-18 replays had 4 such meetings break the merge and 1 not, and no static rule separates them).
 """
 
@@ -172,7 +172,7 @@ def _gate_repo(tmp_path: Path, a_math: str, *, a_ts: int = 1_700_000_100, b_ts: 
 def test_the_gate_never_holds_or_defers_an_unconfirmed_interface_and_still_blocks_a_confirmed_one(
     tmp_path: Path,
 ) -> None:
-    """2026-12-19 (Larry: zero false holds; uncertain is ok): an `interface_unconfirmed` meeting, with an earlier task
+    """2026-12-19 (policy: zero false holds; uncertain is ok): an `interface_unconfirmed` meeting, with an earlier task
     in flight or once it is on main, is allow / `incomplete` with a note, never a block or a defer. A break the
     compiler confirms is still a block."""
     from rung.factory.gate import GatePeer, GateRequest, run_gate
@@ -187,7 +187,8 @@ def test_the_gate_never_holds_or_defers_an_unconfirmed_interface_and_still_block
     assert in_flight.note is not None and "scale" in in_flight.note
     _git(root, "merge", "-q", "--ff-only", "work/a")
     on_main = run_gate(root, GateRequest(main_ref=_git(root, "rev-parse", "main"), candidate_id="b", candidate_ref=b,
-                                         attempt=2), state_dir=state)
+                                         attempt=2), state_dir=state,
+                       value_changes="off")
     assert (on_main.decision, on_main.status) == ("allow", "incomplete")
 
     retyped = "export function scale(n: string): string {\n  return n + n;\n}\n"

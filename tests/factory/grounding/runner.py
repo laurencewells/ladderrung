@@ -55,6 +55,11 @@ class CaseResult:
     duration_ms: float
     detail: str
     interactions: tuple[str, ...]
+    ground_truth: str = ""  # what the merge really does; without it, a case expected to clear is a safe one
+
+    @property
+    def breaks(self) -> bool:
+        return self.ground_truth == "breaks_merged" or (not self.ground_truth and self.expected_outcome != "clear")
 
 
 @dataclass(frozen=True)
@@ -372,7 +377,12 @@ def _evaluate_case(
         if case.expected_outcome == "serialize" and case.unrelated_branch is not None
         else [case.left, case.right]
     )
-    plan = build_plan(repo, base="main", refs=refs, adapter=adapter, cache=cache)
+    if case.expected_outcome == "ask":  # the left side is on main; the agent behind the right one is asked
+        plan = build_plan(repo, base=case.left, refs=[case.right], adapter=adapter, cache=cache, value_changes="ask")
+    elif case.expected_outcome == "clear":  # planned as `gate` and `land` do by default
+        plan = build_plan(repo, base="main", refs=refs, adapter=adapter, cache=cache, value_changes="ask")
+    else:
+        plan = build_plan(repo, base="main", refs=refs, adapter=adapter, cache=cache)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     parallel_refs, serial_refs = _wave_ref_sets(plan)
@@ -381,6 +391,8 @@ def _evaluate_case(
 
     if plan.held:
         actual_outcome = "hold"
+    elif plan.questions:
+        actual_outcome = "ask"
     elif serial_refs:
         actual_outcome = "serialize"
     else:
@@ -450,7 +462,27 @@ def _evaluate_case(
         if not reasons:
             passed = True
 
+    elif case.expected_outcome == "ask":
+        if plan.held:
+            reasons.append(f"expected a question, not hold ({list(plan.held)})")
+        if len(plan.questions) != 1:
+            reasons.append(f"expected one question, got {[q.text for q in plan.questions]}")
+        for change in (q.change for q in plan.questions):
+            if case.expected_target_substring not in change.changed_id:
+                reasons.append(f"asked about {change.changed_id}, not {case.expected_target_substring!r}")
+            values = (("old", case.expected_old, change.old), ("new", case.expected_new, change.new))
+            for name, expected, actual in values:
+                if expected is not None and actual != expected:
+                    reasons.append(f"{name} value is {actual!r}, expected {expected!r}")
+            if case.category == "behaviour_indirect" and len(change.path) < 3:
+                reasons.append(f"behaviour_indirect question has no path through another function: {change.path}")
+        passed = not reasons
+
     else:  # "clear"
+        asked = build_plan(repo, base=case.left, refs=[case.right], adapter=adapter, cache=cache, value_changes="ask")
+        if asked.questions:
+            actual_outcome = "hold" if plan.held else "ask"
+            reasons.append(f"unexpected question: {[q.text for q in asked.questions]}")
         if plan.held:
             reasons.append(f"false hold: held={list(plan.held)}")
         proven = [ix for ix in plan.interactions if ix.kind in PROVEN_KINDS]
@@ -478,6 +510,7 @@ def _evaluate_case(
         duration_ms=elapsed_ms,
         detail=detail,
         interactions=ix_summaries,
+        ground_truth=case.ground_truth,
     )
 
 
@@ -875,64 +908,137 @@ def _current_pass_items(scorecard: FullScorecard) -> list[tuple[str, str, bool, 
     return items
 
 
-def format_scorecard(scorecard: FullScorecard, *, baseline: dict[str, Any] | None = None) -> str:
-    """Format the compact scorecard table, failure diagnostics, and optional baseline diff markers."""
-    headers = ["Stack", "Collisions", "Indirect", "Uncertain", "False Holds", "K-MR Queues", "Gate", "p95", "Wall"]
-    rows: list[list[str]] = []
+_LABEL_WIDTH = 34
+# What Rung did with a planted merge, in words: (a merge that breaks, a safe merge). Capitals are the bad ones.
+_CELLS: dict[str, tuple[str, str]] = {
+    "hold": ("held", "HELD"),
+    "ask": ("asked", "ASKED"),
+    "serialize": ("verify", "verify"),
+    "clear": ("MISSED", "let through"),
+}
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def _headline(scorecard: FullScorecard) -> list[str]:
+    cases = [c for s in scorecard.stacks for c in s.cases]
+    as_expected = sum(1 for c in cases if c.passed)
+    gaps = sum(1 for c in cases if not c.passed and c.known_gap is not None)
+    surprises = len(cases) - as_expected - gaps
+    return [
+        f"{_plural(len(cases), 'planted merge')} on {_plural(len(scorecard.stacks), 'app')}: "
+        f"{as_expected} as expected, {_plural(gaps, 'known gap')}, {_plural(surprises, 'surprise')}"
+    ]
+
+
+def _table(rows: Sequence[tuple[str, Sequence[str]]]) -> list[str]:
+    """Rows of a label and one cell per column, each column as wide as its widest cell."""
+    columns = max((len(cells) for _, cells in rows), default=0)
+    widths = [max((len(cells[i]) for _, cells in rows if i < len(cells)), default=0) for i in range(columns)]
+    return [
+        (label.ljust(_LABEL_WIDTH) + "".join("  " + cell.rjust(widths[i]) for i, cell in enumerate(cells))).rstrip()
+        for label, cells in rows
+    ]
+
+
+def _count_table(scorecard: FullScorecard) -> list[str]:
+    stacks = scorecard.stacks
+
+    def counts(label: str, count: Callable[[StackScorecard], int]) -> tuple[str, list[str]]:
+        values = [count(s) for s in stacks]
+        return label, [*(str(v) for v in values), str(sum(values))]
+
+    def got(breaks: bool, *outcomes: str) -> Callable[[StackScorecard], int]:
+        return lambda s: sum(1 for c in s.cases if c.breaks is breaks and c.actual_outcome in outcomes)
+
+    def right(label: str, pairs: Sequence[tuple[int, int]]) -> tuple[str, list[str]]:
+        total = (sum(p for p, _ in pairs), sum(n for _, n in pairs))
+        return label, [f"{p}/{n}" for p, n in [*pairs, total]]
+
+    slowest = [s.p95_ms / 1000.0 for s in stacks]
+    wall = [s.total_duration_ms / 1000.0 for s in stacks]
+    return _table(
+        [
+            ("", [*(s.stack for s in stacks), "TOTAL"]),
+            counts("Merges that break", lambda s: sum(1 for c in s.cases if c.breaks)),
+            counts("  stopped for certain", got(True, "hold")),
+            counts("  agent asked", got(True, "ask")),
+            counts("  sent to verification", got(True, "serialize")),
+            counts("  MISSED, nothing said", got(True, "clear")),
+            counts("Merges that are safe", lambda s: sum(1 for c in s.cases if not c.breaks)),
+            counts("  let through", got(False, "clear")),
+            counts("  sent to verification (slower)", got(False, "serialize")),
+            counts("  FALSE ALARM, held or asked", got(False, "hold", "ask")),
+            right("Queue scenarios right", [(s.queues_passed, s.queues_total) for s in stacks]),
+            right("Gate scenarios right", [(s.gates_passed, s.gates_total) for s in stacks]),
+            ("Check time, p95", [f"{v:.1f}s" for v in [*slowest, max(slowest, default=0.0)]]),
+            ("Whole run", [f"{v:.0f}s" for v in [*wall, scorecard.total_duration_ms / 1000.0]]),
+        ]
+    )
+
+
+def _case_grid(scorecard: FullScorecard) -> list[str]:
+    """One row per kind of planted merge, one column per app, with what each one got."""
+    stacks = scorecard.stacks
+    rows: list[tuple[str, list[str]]] = []
+    for breaks, title in ((True, "What each breaking merge got"), (False, "What each safe merge got")):
+        ids = list(dict.fromkeys(c.case_id for s in stacks for c in s.cases if c.breaks is breaks))
+        if not ids:
+            continue
+        rows.append((title, [s.stack for s in stacks]))
+        for case_id in ids:
+            cells: list[str] = []
+            for s in stacks:
+                case = next((c for c in s.cases if c.case_id == case_id and c.breaks is breaks), None)
+                if case is None:
+                    cells.append("-")
+                    continue
+                word = _CELLS[case.actual_outcome][0 if breaks else 1]
+                cells.append(word if case.passed else word + ("*" if case.known_gap is not None else "!"))
+            rows.append(("  " + case_id.removeprefix("control_").replace("_", " "), cells))
+    if not rows:
+        return []
+    return [*_table(rows), "  * known gap   ! surprise   - not planted on that app"]
+
+
+def _misses(scorecard: FullScorecard) -> tuple[list[str], list[str]]:
+    """Every result that isn't as expected, one line each: the surprises, then the known gaps with their reason."""
+    surprises: list[str] = []
+    gaps: list[str] = []
+
+    def add(line: str, detail: str, gap: str | None) -> None:
+        if gap is None:
+            surprises.append(f"  {line} ({detail})")
+        else:
+            gaps.append(f"  {line}. {gap}")
+
     for s in scorecard.stacks:
-        rows.append(
-            [
-                s.stack,
-                f"{s.collisions_caught}/{s.collisions_total}",
-                f"{s.indirect_passed}/{s.indirect_total}",
-                f"{s.uncertain_passed}/{s.uncertain_total}",
-                f"{s.false_holds}/{s.controls_total}",
-                f"{s.queues_passed}/{s.queues_total}",
-                f"{s.gates_passed}/{s.gates_total}",
-                f"{s.p95_ms:.0f}ms",
-                f"{s.total_duration_ms / 1000.0:.2f}s",
-            ]
-        )
+        for c in s.cases:
+            if not c.passed:
+                met = f"; met: {', '.join(c.interactions)}" if c.interactions else ""
+                line = f"{s.stack} {c.case_id}: wanted {c.expected_outcome}, got {c.actual_outcome}"
+                add(line, c.detail + met, c.known_gap)
+        for q in s.queues:
+            if not q.passed:
+                add(f"{s.stack} queue {q.scenario_id}", q.detail, q.known_gap)
+        for g in s.gates:
+            if not g.passed:
+                line = f"{s.stack} gate {g.scenario_id}: wanted {g.expected_decision}, got {g.actual_decision}"
+                add(line, g.detail, g.known_gap)
+        if not s.repo_clean:
+            surprises.append(f"  {s.stack}: the extracted repo was left dirty")
+    return surprises, gaps
 
-    if len(scorecard.stacks) > 1:
-        total_coll = sum(s.collisions_caught for s in scorecard.stacks)
-        total_coll_n = sum(s.collisions_total for s in scorecard.stacks)
-        total_ind = sum(s.indirect_passed for s in scorecard.stacks)
-        total_ind_n = sum(s.indirect_total for s in scorecard.stacks)
-        total_unc = sum(s.uncertain_passed for s in scorecard.stacks)
-        total_unc_n = sum(s.uncertain_total for s in scorecard.stacks)
-        total_fh = sum(s.false_holds for s in scorecard.stacks)
-        total_ctrl_n = sum(s.controls_total for s in scorecard.stacks)
-        total_q = sum(s.queues_passed for s in scorecard.stacks)
-        total_q_n = sum(s.queues_total for s in scorecard.stacks)
-        total_g = sum(s.gates_passed for s in scorecard.stacks)
-        total_g_n = sum(s.gates_total for s in scorecard.stacks)
-        rows.append(
-            [
-                "TOTAL",
-                f"{total_coll}/{total_coll_n}",
-                f"{total_ind}/{total_ind_n}",
-                f"{total_unc}/{total_unc_n}",
-                f"{total_fh}/{total_ctrl_n}",
-                f"{total_q}/{total_q_n}",
-                f"{total_g}/{total_g_n}",
-                f"{max((s.p95_ms for s in scorecard.stacks), default=0.0):.0f}ms",
-                f"{scorecard.total_duration_ms / 1000.0:.2f}s",
-            ]
-        )
 
-    widths = [max([len(headers[i]), *(len(r[i]) for r in rows)]) for i in range(len(headers))]
-
-    def _fmt_row(cols: Sequence[str]) -> str:
-        return " | ".join(
-            cols[i].ljust(widths[i]) if i == 0 else cols[i].rjust(widths[i]) for i in range(len(cols))
-        )
-
-    lines = [_fmt_row(headers), "-+-".join("-" * w for w in widths)]
-    for idx, row in enumerate(rows):
-        if len(scorecard.stacks) > 1 and idx == len(rows) - 1:
-            lines.append("-+-".join("-" * w for w in widths))
-        lines.append(_fmt_row(row))
+def format_scorecard(scorecard: FullScorecard, *, baseline: dict[str, Any] | None = None) -> str:
+    """The scorecard in plain words: counts, what each planted merge got, a baseline diff, and every miss explained."""
+    lines = _headline(scorecard)
+    lines += ["", *_count_table(scorecard)]
+    grid = _case_grid(scorecard)
+    if grid:
+        lines += ["", *grid]
 
     if baseline is not None:
         base_map = _baseline_pass_map(baseline)
@@ -948,38 +1054,11 @@ def format_scorecard(scorecard: FullScorecard, *, baseline: dict[str, Any] | Non
             lines.append("Baseline diff:")
             lines.extend(diff_lines)
 
-    diag_lines: list[str] = []
-    for s in scorecard.stacks:
-        for c in s.cases:
-            if not c.passed:
-                tag = "[known_gap] " if c.known_gap is not None else ""
-                gap_note = f" (gap: {c.known_gap})" if c.known_gap is not None else ""
-                ix_str = ", ".join(c.interactions) if c.interactions else "none"
-                diag_lines.append(
-                    f"  {tag}[{s.stack}] case:{c.case_id} expected={c.expected_outcome} "
-                    f"actual={c.actual_outcome} ({c.detail}; interactions=[{ix_str}]){gap_note}"
-                )
-        for q in s.queues:
-            if not q.passed:
-                tag = "[known_gap] " if q.known_gap is not None else ""
-                gap_note = f" (gap: {q.known_gap})" if q.known_gap is not None else ""
-                diag_lines.append(f"  {tag}[{s.stack}] queue:{q.scenario_id} ({q.detail}){gap_note}")
-        for g in s.gates:
-            if not g.passed:
-                tag = "[known_gap] " if g.known_gap is not None else ""
-                gap_note = f" (gap: {g.known_gap})" if g.known_gap is not None else ""
-                diag_lines.append(
-                    f"  {tag}[{s.stack}] gate:{g.scenario_id} expected={g.expected_decision} "
-                    f"actual={g.actual_decision} ({g.detail}){gap_note}"
-                )
-        if not s.repo_clean:
-            diag_lines.append(f"  [{s.stack}] repo left dirty after evaluation")
-
-    if diag_lines:
-        lines.append("")
-        lines.append("Diagnostics:")
-        lines.extend(diag_lines)
-
+    surprises, gaps = _misses(scorecard)
+    if surprises:
+        lines += ["", "Surprises (not in known_gaps.json):", *surprises]
+    if gaps:
+        lines += ["", "Known gaps (known_gaps.json):", *gaps]
     return "\n".join(lines)
 
 

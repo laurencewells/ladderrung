@@ -257,7 +257,7 @@ def test_disjoint_mrs_batch_into_wave_1_and_a_default_meeting_is_serialized(tmp_
     assert plan.base_ref == "main"
     assert plan.base_sha == main_sha
     assert plan.mrs == (("a", a_sha), ("b", b_sha), ("c", c_sha), ("g", g_sha))
-    # 2026-12-19 (Larry: zero false holds): a default change met by a caller that relies on it is never a hold;
+    # 2026-12-19 (policy: zero false holds): a default change met by a caller that relies on it is never a hold;
     # the meeting is kept and the branch goes to serialized verification.
     assert plan.held == () and plan.repair_tickets == ()
     assert plan.waves[0] == Wave(index=1, refs=("a", "c", "g"), mode="parallel_batch")
@@ -445,7 +445,7 @@ def test_stale_branch_meeting_main_on_a_default_is_serialized_even_alone(tmp_pat
 
     plan = build_plan(root, base="main", adapter=adapter)
 
-    # 2026-12-19 (Larry: zero false holds): a default change met by a caller that relies on it is never a hold;
+    # 2026-12-19 (policy: zero false holds): a default change met by a caller that relies on it is never a hold;
     # the meeting is kept and the branch goes to serialized verification.
     assert plan.held == () and plan.repair_tickets == ()
     assert plan.waves == (Wave(index=1, refs=("b",), mode="serialized_verify"),)
@@ -887,7 +887,7 @@ def test_remaining_branches_meeting_on_a_default_are_serialized_not_held(tmp_pat
 
     plan = build_plan(root, base="main", adapter=adapter)
 
-    # 2026-12-19 (Larry: zero false holds): a default change met by a caller that relies on it is never a hold;
+    # 2026-12-19 (policy: zero false holds): a default change met by a caller that relies on it is never a hold;
     # the meeting is kept and the branch goes to serialized verification.
     assert plan.held == () and plan.repair_tickets == ()
     assert plan.waves[0] == Wave(index=1, refs=("a",), mode="parallel_batch")

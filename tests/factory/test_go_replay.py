@@ -77,6 +77,12 @@ def _assert_clean(repo: Path) -> None:
     assert _git(repo, "status", "--porcelain", "--ignored") == ""
 
 
+# Pinned `clear` pairs that the route behaviour rule (docs/evidence/2026-12-23-route-behaviour) sends to verification:
+# work/f changes `makeUniqueSlug`, which the POST /api/articles handler calls, and work/j's new test reads that route
+# (one article, so the new numbering never shows, and the merged tests pass). Never held; A policy choice.
+_VERIFIED_THROUGH_A_ROUTE = {frozenset({"work/f", "work/j"}): "route:http:app:POST/api/articles"}
+
+
 def test_full_queue_matches_every_pinned_pair_verdict(replay: _Replay) -> None:
     plan = _plan(replay, "work/*")
     pairs = replay.oracle["pairs"]
@@ -85,7 +91,10 @@ def test_full_queue_matches_every_pinned_pair_verdict(replay: _Replay) -> None:
         assert isinstance(entry, dict)
         left, right, expect = entry["left"], entry["right"], entry["expect"]
         hits = _pair(plan, left, right)
-        if expect == "clear":
+        route = _VERIFIED_THROUGH_A_ROUTE.get(frozenset({left, right}))
+        if expect == "clear" and route is not None:
+            assert [(ix.kind, ix.target) for ix in hits] == [("behaviour", route)], (left, right, hits)
+        elif expect == "clear":
             assert hits == [], (left, right, hits)
         else:
             assert any(ix.kind == expect and entry["target"] in ix.target for ix in hits), (left, right, hits)

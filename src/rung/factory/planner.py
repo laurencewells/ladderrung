@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from rung.factory.adapters import SemanticAdapter
 from rung.factory.cache import GraphCache
@@ -18,25 +18,34 @@ from rung.factory.git_ops import (
     changed_paths,
     discover_branches,
     merge_base,
+    read_blobs,
     speculative_merge,
 )
-from rung.factory.graph import DependencyGraph, Reach, indirect_meetings
+from rung.factory.graph import Answers, DependencyGraph, Reach, Reads, answer_meetings, indirect_meetings
 from rung.factory.ir import (
     CommitGraph,
     Delta,
     Interaction,
     InteractionKind,
+    Question,
     RepairTicket,
     Span,
     Wave,
     WavePlan,
 )
+from rung.factory.meetings import Shift, question, settle
+from rung.factory.values import ValueIndex
+
+# What to do about a value that changed between main and a branch that relies on it: ask the branch's agent, hold it
+# when both values are known (ask otherwise), or only verify it on its own, with a note that says how it changed.
+# `off` doesn't look at values at all: a changed body is a meeting even when it gives the same value.
+ValueMode = Literal["ask", "strict", "note", "off"]
 
 # Kinds that are proof for a hold. `behaviour` (a function's body changed and the other side calls it) is not: in
 # the 2026-12-17 replays of 104 real factory attempts it held 2 real clashes and 2 harmless merges (policy (b),
-# Larry 2026-12-17: a hold must be certain). It still meets, so the pair goes to serialized verification.
+# Policy 2026-12-17: a hold must be certain). It still meets, so the pair goes to serialized verification.
 PROVEN_KINDS: frozenset[InteractionKind] = frozenset({"text_conflict", "interface", "contract"})
-# Meetings that send a pair to serialized verification, named in the gate's note. Never proof (Larry, 2026-12-19:
+# Meetings that send a pair to serialized verification, named in the gate's note. Never proof (policy, 2026-12-19:
 # "false holds are the enemy, cannot have any"; "uncertain is ok"):
 # - `interface_unconfirmed` (an interface change the merged program still type-checks against): right 4 times in 5
 #   in the 2026-12-18 replays.
@@ -45,7 +54,7 @@ PROVEN_KINDS: frozenset[InteractionKind] = frozenset({"text_conflict", "interfac
 #   replays and Run G live; 5 were false holds). Planted default pairs still break; they are now verified on
 #   their own instead of held.
 SERIALIZED_KINDS: frozenset[InteractionKind] = frozenset(
-    {"uncertain", "behaviour", "interface_unconfirmed", "default"}
+    {"uncertain", "behaviour", "interface_unconfirmed", "default", "value"}
 )
 
 _TICKET_DIAGNOSTICS_CAP = 4000
@@ -152,6 +161,8 @@ def _compute_plan_hash(
     held: Sequence[str],
     interactions: Sequence[Interaction],
     repair_tickets: Sequence[RepairTicket],
+    questions: Sequence[Question] = (),
+    value_notes: Sequence[Question] = (),
 ) -> str:
     chunks: list[bytes] = [enc("plan/1", base_ref, base_sha, env_hash)]
     for ref_name, ref_sha in sorted(mrs):
@@ -179,8 +190,14 @@ def _compute_plan_hash(
             chunks.append(_encode_span("ix-r", sp))
         if ix.path:  # only indirect meetings carry one, so every other plan hash is unchanged
             chunks.append(enc("ix-path", *ix.path))
+        if ix.value is not None:
+            chunks.append(enc("ix-value", ix.value.changed_by, ix.value.digest))
     for ticket in repair_tickets:
         chunks.append(enc("ticket", ticket.ref, ticket.base_sha, ticket.reason_kind, *ticket.blocked_by))
+    for q in questions:
+        chunks.append(enc("question", q.ref, q.id))
+    for q in value_notes:
+        chunks.append(enc("value-note", q.ref, q.id))
     return sha(b"".join(chunks))
 
 
@@ -197,6 +214,85 @@ def _paths_disjoint(a: set[str], b: set[str]) -> bool:
     return prefixes_b.isdisjoint(a)
 
 
+class _Routes:
+    """Each side's changed route answers and new route reads, built once per delta (fork and head commit)."""
+
+    def __init__(self, get_graph: Callable[[str], CommitGraph]) -> None:
+        self._get_graph = get_graph
+        self._answers: dict[tuple[str, str], Answers] = {}
+        self._reads: dict[tuple[str, str], Reads] = {}
+
+    def meet(self, left: tuple[str, Delta], right: tuple[str, Delta]) -> list[Interaction]:
+        """A route one side's change answers differently, newly read by the other, in both directions."""
+        out: list[Interaction] = []
+        for (a_ref, a), (b_ref, b) in ((left, right), (right, left)):
+            out.extend(answer_meetings(a_ref, self._answers_of(a), b_ref, self._reads_of(b)))
+        return out
+
+    def _answers_of(self, d: Delta) -> Answers:
+        key = (d.fork_sha, d.head_sha)
+        if key not in self._answers:
+            self._answers[key] = Answers.of(d, self._get_graph(d.fork_sha), self._get_graph(d.head_sha))
+        return self._answers[key]
+
+    def _reads_of(self, d: Delta) -> Reads:
+        key = (d.fork_sha, d.head_sha)
+        if key not in self._reads:
+            self._reads[key] = Reads.of(d, self._get_graph(d.head_sha))
+        return self._reads[key]
+
+
+class _Shifts:
+    """Each side's change to the values, built once per pair of commits."""
+
+    def __init__(self, get_graph: Callable[[str], CommitGraph]) -> None:
+        self._get_graph = get_graph
+        self._indexes: dict[str, ValueIndex] = {}
+        self._shifts: dict[tuple[str, str], Shift] = {}
+
+    def _index(self, commit_sha: str) -> ValueIndex:
+        if commit_sha not in self._indexes:
+            self._indexes[commit_sha] = ValueIndex.of(self._get_graph(commit_sha))
+        return self._indexes[commit_sha]
+
+    def of(self, delta: Delta) -> Shift:
+        key = (delta.fork_sha, delta.head_sha)
+        if key not in self._shifts:
+            self._shifts[key] = Shift(self._index(delta.fork_sha), self._index(delta.head_sha))
+        return self._shifts[key]
+
+    def settle(
+        self,
+        left: tuple[str, Delta],
+        right: tuple[str, Delta],
+        met: Sequence[Interaction],
+        root: Path,
+        candidate: Callable[[], str | None],
+        drop: bool,
+    ) -> tuple[list[Interaction], list[Interaction]]:
+        """Settle a pair's meetings in both directions. The second value is those that never decide placement (an
+        indirect path, or a value no pair rule met), with `left` on their left. Without `drop`, none goes away."""
+        def merged(paths: Sequence[str]) -> list[str] | None:
+            sha_ = candidate()
+            return None if sha_ is None else [
+                blob.decode("utf-8", errors="replace") for blob in read_blobs(root, sha_, paths).values()
+            ]
+
+        for (a_ref, a), (b_ref, b) in ((left, right), (right, left)):
+            met = settle(a_ref, a, self.of(a), b_ref, b, met, merged, drop, self.of(b).after)
+        direct: list[Interaction] = []
+        aside: list[Interaction] = []
+        for ix in met:
+            if not ix.path:
+                direct.append(ix)
+            elif ix.kind == "value" and ix.left == right[0]:
+                aside.append(replace(ix, left=ix.right, right=ix.left, left_spans=ix.right_spans,
+                                     right_spans=ix.left_spans))
+            else:
+                aside.append(ix)
+        return direct, aside
+
+
 def _evaluate_branches(
     root: Path,
     *,
@@ -204,24 +300,31 @@ def _evaluate_branches(
     base_sha: str,
     branches: Sequence[BranchRef],
     get_graph: Callable[[str], CommitGraph],
+    shifts: _Shifts,
+    routes: _Routes,
     checker: _InterfaceChecker | None = None,
+    mode_of: Callable[[str], ValueMode],
+    accepted: Set[str],
 ) -> tuple[
     dict[str, Delta],
     dict[str, RepairTicket],
+    dict[str, tuple[Question, ...]],
     set[str],
     list[Interaction],
     list[Interaction],
     dict[str, str],
     dict[str, set[str]],
 ]:
-    """Compute per-branch deltas and check stale branches against changes on `base`. The last values are indirect
-    meetings with what main gained, per-branch fork SHAs, and per-branch changed path sets."""
+    """Compute per-branch deltas and check stale branches against changes on `base`. After the held branches come the
+    questions of those with a changed value nobody accepted; the last values are indirect meetings with what main
+    gained, per-branch fork SHAs, and per-branch changed path sets."""
     deltas_by_name: dict[str, Delta] = {}
     main_deltas_by_fork: dict[str, Delta] = {}
     main_changed_by_fork: dict[str, set[str]] = {}
     fork_by_name: dict[str, str] = {}
     changed_by_name: dict[str, set[str]] = {}
     held_tickets: dict[str, RepairTicket] = {}
+    questions: dict[str, tuple[Question, ...]] = {}
     stale_uncertain: set[str] = set()
     indirect: list[Interaction] = []
     interactions: list[Interaction] = []
@@ -259,6 +362,8 @@ def _evaluate_branches(
             main_deltas_by_fork[fork_sha] = main_delta
 
         stale_ixs = compare_deltas(base, main_delta, b.name, b_delta)
+        stale_ixs.extend(routes.meet((base, main_delta), (b.name, b_delta)))
+        reached: list[Interaction] = []
         if not any(ix.kind in PROVEN_KINDS for ix in stale_ixs):
             # What main changed, reached by the branch's calls through other symbols. Kept out of the placement and
             # hold decisions entirely: only moved to serialized verification afterwards (`_route_indirect`).
@@ -267,7 +372,7 @@ def _evaluate_branches(
                 if base_graph is None:
                     base_graph = DependencyGraph.from_commit(get_graph(base_sha))
                 reach = main_reach[fork_sha] = Reach.of(main_delta, base_graph)
-            indirect.extend(indirect_meetings(base, reach, b.name, b_delta))
+            reached = indirect_meetings(base, reach, b.name, b_delta)
         needs_merge = (
             not _paths_disjoint(main_changed_by_fork[fork_sha], changed_by_name[b.name])
             or (checker is not None and checker.active and any(ix.kind == "interface" for ix in stale_ixs))
@@ -291,6 +396,29 @@ def _evaluate_branches(
         diagnostics = None
         if checker is not None:
             stale_ixs, diagnostics = checker.confirm(candidate, (b.sha,), stale_ixs)
+        if not any(ix.kind in PROVEN_KINDS for ix in stale_ixs):
+            stale_ixs, reached = shifts.settle(
+                (base, main_delta), (b.name, b_delta), [*stale_ixs, *reached], root,
+                lambda c=candidate, s=b.sha: c or speculative_merge(root, base_sha, [s])[0],  # type: ignore[misc]
+                mode_of(b.name) != "off",
+            )
+        indirect.extend(reached)
+
+        mode = mode_of(b.name)
+        valued = [ix for ix in (*stale_ixs, *reached) if ix.value is not None] if mode != "off" else []
+        valued.sort(key=_interaction_sort_key)
+        # A use that was there before is no proof for a hold (delta.counted_references), so it is only asked about.
+        known = [ix for ix in valued if ix.value is not None and ix.value.known and ix.value.new_use]
+        if mode == "strict" and known:
+            interactions.extend(stale_ixs)
+            held_tickets[b.name] = RepairTicket(
+                ref=b.name, base_sha=base_sha, blocked_by=(base,), reason_kind=known[0].kind, interactions=tuple(known)
+            )
+            continue
+        asked = [question(ix.value, base, b.name) for ix in valued if ix.value is not None]
+        unanswered = {q.id: q for q in asked if q.id not in accepted}
+        if unanswered:
+            questions[b.name] = tuple(unanswered[i] for i in sorted(unanswered))
 
         if not stale_ixs:
             continue
@@ -313,6 +441,7 @@ def _evaluate_branches(
     return (
         deltas_by_name,
         held_tickets,
+        questions,
         stale_uncertain,
         interactions,
         indirect,
@@ -330,7 +459,10 @@ def _collect_pair_interactions(
     fork_by_name: dict[str, str],
     changed_by_name: dict[str, set[str]],
     get_graph: Callable[[str], CommitGraph],
+    shifts: _Shifts,
+    routes: _Routes,
     checker: _InterfaceChecker | None = None,
+    mode_of: Callable[[str], ValueMode],
     pair_diagnostics: dict[frozenset[str], str] | None = None,
 ) -> tuple[dict[frozenset[str], tuple[Interaction, ...]], list[Interaction], list[Interaction]]:
     """Compute pairwise semantic and textual interactions across active branches. The last value is the indirect
@@ -352,9 +484,13 @@ def _collect_pair_interactions(
             b_j = active_branches[j]
             delta_j = deltas_by_name[b_j.name]
             ixs = compare_deltas(b_i.name, delta_i, b_j.name, delta_j)
+            ixs.extend(routes.meet((b_i.name, delta_i), (b_j.name, delta_j)))
+            reached: list[Interaction] = []
             if not any(ix.kind in PROVEN_KINDS for ix in ixs):
-                indirect.extend(indirect_meetings(b_i.name, reach_of(b_i, delta_i), b_j.name, delta_j))
-                indirect.extend(indirect_meetings(b_j.name, reach_of(b_j, delta_j), b_i.name, delta_i))
+                reached = [
+                    *indirect_meetings(b_i.name, reach_of(b_i, delta_i), b_j.name, delta_j),
+                    *indirect_meetings(b_j.name, reach_of(b_j, delta_j), b_i.name, delta_i),
+                ]
             needs_merge = (
                 fork_by_name.get(b_i.name) != base_sha
                 or fork_by_name.get(b_j.name) != base_sha
@@ -380,6 +516,15 @@ def _collect_pair_interactions(
                 ixs, diagnostics = checker.confirm(candidate, (b_i.sha, b_j.sha), ixs)
                 if diagnostics and pair_diagnostics is not None:
                     pair_diagnostics[_pair_key(b_i.name, b_j.name)] = diagnostics
+            if not any(ix.kind in PROVEN_KINDS for ix in ixs):
+                ixs, reached = shifts.settle(
+                    (b_i.name, delta_i), (b_j.name, delta_j), [*ixs, *reached], root,
+                    lambda c=candidate, s=(b_i.sha, b_j.sha): (  # type: ignore[misc]
+                        c or speculative_merge(root, base_sha, s)[0]
+                    ),
+                    mode_of(b_i.name) != "off" or mode_of(b_j.name) != "off",
+                )
+            indirect.extend(reached)
             if ixs:
                 ixs.sort(key=_interaction_sort_key)
                 pair_interactions[_pair_key(b_i.name, b_j.name)] = tuple(ixs)
@@ -501,8 +646,15 @@ def build_plan(
     refs: Sequence[str] | None = None,
     adapter: SemanticAdapter,
     cache: GraphCache | None = None,
+    value_changes: ValueMode = "off",
+    value_refs: Set[str] | None = None,
+    accepted: Set[str] = frozenset(),
 ) -> WavePlan:
-    """Build a deterministic KxK `WavePlan` for open branches ahead of `base`."""
+    """Build a deterministic KxK `WavePlan` for open branches ahead of `base`.
+
+    `value_changes` says what a changed value between `base` and a branch leads to; `value_refs` limits it to those
+    branches (the others are as in `off`). A branch with a question whose id isn't in `accepted` is in no wave. In
+    `note` nothing is asked: the branch is placed, and `value_notes` says what a question would have."""
     base_sha, branches = discover_branches(root, base=base, pattern=pattern, refs=refs)
     env_hash = adapter.env_hash(root, base_sha)
 
@@ -547,10 +699,16 @@ def build_plan(
             cache.put(extracted)
         return extracted
 
+    def mode_of(name: str) -> ValueMode:
+        return value_changes if value_refs is None or name in value_refs else "off"
+
     checker = _InterfaceChecker(root, adapter, base_sha)
+    shifts = _Shifts(get_graph)
+    routes = _Routes(get_graph)
     (
         deltas_by_name,
         held_tickets,
+        questions_by_name,
         stale_uncertain,
         stale_ixs,
         stale_indirect,
@@ -562,7 +720,11 @@ def build_plan(
         base_sha=base_sha,
         branches=branches,
         get_graph=get_graph,
+        shifts=shifts,
+        routes=routes,
         checker=checker,
+        mode_of=mode_of,
+        accepted=accepted,
     )
 
     active_branches = [b for b in branches if b.name not in held_tickets]
@@ -575,19 +737,39 @@ def build_plan(
         fork_by_name=fork_by_name,
         changed_by_name=changed_by_name,
         get_graph=get_graph,
+        shifts=shifts,
+        routes=routes,
         checker=checker,
+        mode_of=mode_of,
         pair_diagnostics=pair_diagnostics,
     )
 
-    waves, batch_split_ixs = _schedule_waves(
-        root,
-        base_sha=base_sha,
-        active_branches=active_branches,
-        stale_uncertain=stale_uncertain,
-        pair_interactions=pair_interactions,
-        held_tickets=held_tickets,
-        pair_diagnostics=pair_diagnostics,
-    )
+    def schedule(names: Set[str]) -> tuple[list[Wave], list[Interaction], dict[str, RepairTicket]]:
+        tickets: dict[str, RepairTicket] = {}
+        placed, split = _schedule_waves(
+            root,
+            base_sha=base_sha,
+            active_branches=[b for b in active_branches if b.name in names],
+            stale_uncertain=stale_uncertain,
+            pair_interactions=pair_interactions,
+            held_tickets=tickets,
+            pair_diagnostics=pair_diagnostics,
+        )
+        return placed, split, tickets
+
+    active = {b.name for b in active_branches}
+    waves, batch_split_ixs, pair_tickets = schedule(active)
+    asked = {name for name in questions_by_name if mode_of(name) != "note"}
+    if asked:
+        # An asked branch is not about to land, so it holds nobody back. It is itself held as it would be without the
+        # question, when work that can land blocks it.
+        still_held = {n: t for n, t in pair_tickets.items() if n in asked and not set(t.blocked_by) <= asked}
+        waves, batch_split_ixs, pair_tickets = schedule(active - asked)
+        pair_tickets.update(still_held)
+    held_tickets.update(pair_tickets)
+    stated = [q for b in branches if b.name not in held_tickets for q in questions_by_name.get(b.name, ())]
+    questions = tuple(q for q in stated if q.ref in asked)
+    value_notes = tuple(q for q in stated if q.ref not in asked)
     waves = _route_indirect(waves, stale_indirect, pair_indirect)
 
     all_interactions = sorted(
@@ -605,6 +787,8 @@ def build_plan(
         held=held,
         interactions=all_interactions,
         repair_tickets=repair_tickets,
+        questions=questions,
+        value_notes=value_notes,
     )
 
     return WavePlan(
@@ -617,4 +801,6 @@ def build_plan(
         waves=tuple(waves),
         held=held,
         repair_tickets=repair_tickets,
+        questions=questions,
+        value_notes=value_notes,
     )

@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields, is_dataclass
 from typing import Any, Literal, cast, get_args
 
-SCHEMA_VERSION: int = 2
+SCHEMA_VERSION: int = 4
 
 SymbolKind = Literal["fn", "method", "class", "field", "type", "const", "route", "env"]
 RefKind = Literal["call", "read", "write", "type_ref"]
@@ -15,16 +15,34 @@ ContractKind = Literal["query_key", "route", "env", "wire_field", "db_column"]
 ContractMode = Literal["define", "read", "write", "invalidate_prefix", "invalidate_exact"]
 # `interface_unconfirmed`: an `interface` meeting whose merged program still type-checks (TypeScript). Not proof:
 # it sends the pair to serialized verification (2026-12-19).
+# `value`: a value the other side relies on changed, where no other rule met the pair (a constant, for example).
 InteractionKind = Literal[
-    "text_conflict", "interface", "interface_unconfirmed", "default", "behaviour", "contract", "uncertain"
+    "text_conflict", "interface", "interface_unconfirmed", "default", "behaviour", "contract", "uncertain", "value"
 ]
 WaveMode = Literal["parallel_batch", "serialized_verify"]
+# What a value is made of (`ValueExpr.op`):
+#   const   `text` is a canonical literal with its type (`num:20`, `str:open`, `undefined`)
+#   param   `text` is the parameter key; `^N.key` is a parameter of the lambda N levels up (0 is the innermost)
+#   ref     `text` is the symbol id of an in-repo constant or field
+#   call    `text` is the symbol id of an in-repo callee; `args` are its bound arguments, `keys` their parameter keys
+#   ext     `text` names something outside the repository, or an operator (`op:+`); `args` are its receiver and
+#           arguments. A name ending in `()` is a call that may do anything; one ending in `(=)` is a language built-in
+#           that only gives a value (`.toLowerCase(=)`); any other is a plain member. `op:maybe` marks a value whose
+#           type allows undefined, and `op:default` picks its second value when the first is undefined.
+#   obj     `keys` are property names, `args` their values; a `...` key spreads its value at that place
+#   arr     `args` are the elements; an element marked by a `...` key (one key per element) is spread
+#   cond    `args` are the test, the value when it holds, and the value when it doesn't
+#   get     `text` is the property read, `args` the object
+#   lambda  `args` are its return value and its effects (an `arr`); `keys` its parameter keys
+#   opaque  code that can't be read: `text` is its hash, `args` what it depends on, `keys` one `file:line: reason`
+ValueOp = Literal["const", "param", "ref", "call", "ext", "obj", "arr", "cond", "get", "lambda", "opaque"]
 
 _SYMBOL_KINDS: frozenset[str] = frozenset(get_args(SymbolKind))
 _REF_KINDS: frozenset[str] = frozenset(get_args(RefKind))
 _CONFIDENCES: frozenset[str] = frozenset(get_args(Confidence))
 _CONTRACT_KINDS: frozenset[str] = frozenset(get_args(ContractKind))
 _CONTRACT_MODES: frozenset[str] = frozenset(get_args(ContractMode))
+_VALUE_OPS: frozenset[str] = frozenset(get_args(ValueOp))
 
 
 @dataclass(frozen=True)
@@ -52,6 +70,28 @@ class Symbol:
 
 
 @dataclass(frozen=True)
+class ValueExpr:
+    """How a value is worked out (see `ValueOp`). In JSON it is the list `[op, text, args, keys]`, cut after its last
+    non-empty part."""
+
+    op: ValueOp
+    text: str = ""
+    args: tuple[ValueExpr, ...] = ()
+    keys: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ValueFact:
+    """One thing a symbol produces. `output`: `return`, `effects` (an `arr`, in order), `throws`, `value` (a constant
+    or field) or `default:<param>`."""
+
+    owner_id: str
+    output: str
+    expr: ValueExpr
+    line: int = 0  # where the owner is, when it has no `Symbol` (a constant its file keeps to itself)
+
+
+@dataclass(frozen=True)
 class Reference:
     source_id: str
     target_id: str | None
@@ -64,6 +104,13 @@ class Reference:
     detail: str
     # Positional argument count of a call or construction; None when unknown (a spread argument) or not a call.
     arity: int | None = None
+    # The value passed for each parameter that got one; None when the adapter records no values here.
+    args: tuple[tuple[str, ValueExpr], ...] | None = None
+    # Dotted paths read from the result. None: unknown, so all of it counts. Empty: none of it is read.
+    uses: tuple[str, ...] | None = None
+    # A read recorded for its value alone (a constant used by name): no other pair rule meets it.
+    rendered: bool = False  # it names a JSX element: nothing in code reads what that renders
+    value_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -75,6 +122,12 @@ class Contract:
     mode: ContractMode
     span: Span
     has_fallback: bool
+    # A route define's handlers: the symbols whose code answers it (a registered function, or the declaration holding
+    # an inline handler), in registration order. Empty when no symbol holds it, and for every other contract.
+    handlers: tuple[str, ...] = ()
+    # A route define's own code (its registration, inline handlers included), hashed like a symbol body, so a handler
+    # that holds several registrations (an MSW mock list) changes only the routes whose code changed. "": not known.
+    body_hash: str = ""
 
 
 @dataclass(frozen=True)
@@ -95,6 +148,7 @@ class FileFacts:
     references: tuple[Reference, ...]
     contracts: tuple[Contract, ...]
     uncertainties: tuple[Uncertainty, ...]
+    values: tuple[ValueFact, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -128,6 +182,23 @@ class Delta:
 
 
 @dataclass(frozen=True)
+class ValueChange:
+    """A value one side relies on (`consumer_id`) and the other side changed (`changed_id`, on `changed_by`)."""
+
+    old: str
+    new: str
+    known: bool  # both values are known, not just how they are worked out
+    consumer_id: str
+    changed_id: str
+    path: tuple[str, ...]
+    changed_by: str
+    digest: str  # of the old and new value, so a different change is a different question
+    changed_at: Span
+    used_at: Span
+    new_use: bool = True  # the consumer's side added this use; False: it was there, in code that side edited
+
+
+@dataclass(frozen=True)
 class Interaction:
     left: str
     right: str
@@ -139,6 +210,17 @@ class Interaction:
     # An indirect meeting's dependency path (symbol ids, the other side's code first, the changed symbol last);
     # empty for every other interaction. `detail` is the display string built from it.
     path: tuple[str, ...] = ()
+    value: ValueChange | None = None
+
+
+@dataclass(frozen=True)
+class Question:
+    """What the agent behind `ref` is asked about a changed value (see gate.py)."""
+
+    id: str
+    ref: str
+    text: str
+    change: ValueChange
 
 
 @dataclass(frozen=True)
@@ -169,9 +251,20 @@ class WavePlan:
     waves: tuple[Wave, ...]
     held: tuple[str, ...]
     repair_tickets: tuple[RepairTicket, ...]
+    questions: tuple[Question, ...] = ()
+    value_notes: tuple[Question, ...] = ()  # the same statements in `note` mode, which leaves nobody out
+
+
+def _expr_to_json(expr: ValueExpr) -> list[Any]:
+    out: list[Any] = [expr.op, expr.text, [_expr_to_json(a) for a in expr.args], list(expr.keys)]
+    while len(out) > 1 and not out[-1]:
+        out.pop()
+    return out
 
 
 def _to_json_value(value: Any) -> Any:
+    if isinstance(value, ValueExpr):
+        return _expr_to_json(value)
     if is_dataclass(value) and not isinstance(value, type):
         return {f.name: _to_json_value(getattr(value, f.name)) for f in fields(value)}
     if isinstance(value, (tuple, list)):
@@ -309,6 +402,51 @@ def _reference_from_dict(raw: Any, context: str) -> Reference:
         scope=_require_str(m, "scope", context),
         detail=_require_str(m, "detail", context),
         arity=_optional_arity(m, context),
+        args=_optional_args(m, context),
+        uses=None if m.get("uses") is None else _require_str_tuple(m, "uses", context),
+        rendered="rendered" in m and _require_bool(m, "rendered", context),
+        value_only="value_only" in m and _require_bool(m, "value_only", context),
+    )
+
+
+def _value_expr_from_json(raw: Any, context: str) -> ValueExpr:
+    if not isinstance(raw, (list, tuple)) or not 1 <= len(raw) <= 4:
+        raise TypeError(f"{context} must be a list of 1 to 4 parts")
+    empty: list[Any] = ["", [], []]
+    parts: list[Any] = [*raw, *empty[len(raw) - 1:]]
+    op, text, args, keys = parts
+    if not isinstance(op, str) or not isinstance(text, str):
+        raise TypeError(f"{context} op and text must be str")
+    if not isinstance(args, (list, tuple)) or not isinstance(keys, (list, tuple)):
+        raise TypeError(f"{context} args and keys must be lists")
+    if not all(isinstance(k, str) for k in keys):
+        raise TypeError(f"{context} keys must be str")
+    return ValueExpr(
+        op=cast(ValueOp, _require_literal(op, _VALUE_OPS, context)),
+        text=text,
+        args=tuple([_value_expr_from_json(a, context) for a in args]),
+        keys=tuple(keys),
+    )
+
+
+def _optional_args(m: Mapping[str, Any], context: str) -> tuple[tuple[str, ValueExpr], ...] | None:
+    if m.get("args") is None:
+        return None
+    out: list[tuple[str, ValueExpr]] = []
+    for idx, pair in enumerate(_require_seq(m, "args", context)):
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2 or not isinstance(pair[0], str):
+            raise TypeError(f"{context}.args[{idx}] must be a [name, value] pair")
+        out.append((pair[0], _value_expr_from_json(pair[1], f"{context}.args[{idx}]")))
+    return tuple(out)
+
+
+def _value_fact_from_dict(raw: Any, context: str) -> ValueFact:
+    m = _require_mapping(raw, context)
+    return ValueFact(
+        owner_id=_require_str(m, "owner_id", context),
+        output=_require_str(m, "output", context),
+        expr=_value_expr_from_json(_require_field(m, "expr", context), f"{context}.expr"),
+        line=_require_int(m, "line", context) if "line" in m else 0,
     )
 
 
@@ -345,6 +483,8 @@ def _contract_from_dict(raw: Any, context: str) -> Contract:
         mode=mode,
         span=_span_from_dict(_require_field(m, "span", context), f"{context}.span"),
         has_fallback=_require_bool(m, "has_fallback", context),
+        handlers=_optional_str_tuple(m, "handlers", context),
+        body_hash=_require_str(m, "body_hash", context) if m.get("body_hash") is not None else "",
     )
 
 
@@ -380,6 +520,10 @@ def _file_facts_from_dict(raw: Any, context: str) -> FileFacts:
         uncertainties=tuple(
             _uncertainty_from_dict(item, f"{context}.uncertainties[{i}]")
             for i, item in enumerate(_require_seq(m, "uncertainties", context))
+        ),
+        values=tuple(
+            _value_fact_from_dict(item, f"{context}.values[{i}]")
+            for i, item in enumerate(_require_seq(m, "values", context) if "values" in m else ())
         ),
     )
 

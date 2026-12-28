@@ -645,6 +645,8 @@ def test_bulletproof_react_multi_mr_replays(
             "work/[abefg]",
             "--ts-lib",
             str(ts_lib),
+            "--value-changes",
+            "ask",
             "--dry-run",
             "--json",
         ]
@@ -653,8 +655,11 @@ def test_bulletproof_react_multi_mr_replays(
     cli_out, cli_err = capsys.readouterr()
     assert cli_err == ""
     cli_payload = json.loads(cli_out)
-    # work/b's default meeting is serialized (verified on its own), so a dry run lands it after the batch.
-    assert set(cli_payload["result"]["landed"]) == {"work/a", "work/e", "work/g", "work/b"}
+    # work/b relies on the default work/a changed: once work/a lands, it is asked about that instead of landing.
+    assert set(cli_payload["result"]["landed"]) == {"work/a", "work/e", "work/g"}
+    (question,) = cli_payload["result"]["questions"]
+    assert question["ref"] == "work/b" and "useDisclosure" in question["change"]["changed_id"]
+    assert (question["change"]["old"], question["change"]["new"]) == ("false", "true")
     assert set(cli_payload["result"]["held"]) == {"work/f"}
 
     # Verify human output on uncertain queue shows Wave 1 [parallel_batch] and Wave 2 [serialized_verify]

@@ -357,6 +357,7 @@ type routeRegistration struct {
 	pathOK     bool
 	subtree    bool // Mount / Static: everything under path
 	routerExpr ast.Expr
+	handlerAt  int // the first handler argument (0: none, as for Mount and Static)
 }
 
 func (a *analyzer) matchRegistration(lf *loadedFile, call *ast.CallExpr) (routeRegistration, bool) {
@@ -377,7 +378,7 @@ func (a *analyzer) matchRegistration(lf *loadedFile, call *ast.CallExpr) (routeR
 		if fn.Pkg().Path() == "net/http" && (name == "Handle" || name == "HandleFunc") {
 			pat, ok := constString(info, arg(0))
 			m, p := splitMuxPattern(pat)
-			return routeRegistration{kind: "mux", method: m, path: p, pathOK: ok}, true
+			return routeRegistration{kind: "mux", method: m, path: p, pathOK: ok, handlerAt: 1}, true
 		}
 		return routeRegistration{}, false
 	}
@@ -393,6 +394,7 @@ func (a *analyzer) matchRegistration(lf *loadedFile, call *ast.CallExpr) (routeR
 		case httpVerbs[name]:
 			reg.method = name
 			reg.path, reg.pathOK = constString(info, arg(0))
+			reg.handlerAt = 1
 		case name == "Any" || name == "Match":
 			reg.method = "*"
 			idx := 0
@@ -400,12 +402,14 @@ func (a *analyzer) matchRegistration(lf *loadedFile, call *ast.CallExpr) (routeR
 				idx = 1
 			}
 			reg.path, reg.pathOK = constString(info, arg(idx))
+			reg.handlerAt = idx + 1
 		case name == "Handle" || name == "Add":
 			m, ok := constString(info, arg(0))
 			if ok {
 				reg.method = strings.ToUpper(m)
 			}
 			reg.path, reg.pathOK = constString(info, arg(1))
+			reg.handlerAt = 2
 		case name == "Static" || name == "StaticFS":
 			reg.method = "GET"
 			reg.path, reg.pathOK = constString(info, arg(0))
@@ -418,16 +422,19 @@ func (a *analyzer) matchRegistration(lf *loadedFile, call *ast.CallExpr) (routeR
 		case httpVerbs[upper] && name == strings.ToUpper(name[:1])+strings.ToLower(name[1:]):
 			reg.method = upper
 			reg.path, reg.pathOK = constString(info, arg(0))
+			reg.handlerAt = 1
 		case name == "Handle" || name == "HandleFunc":
 			pat, ok := constString(info, arg(0))
 			reg.method, reg.path = splitMuxPattern(pat)
 			reg.pathOK = ok
+			reg.handlerAt = 1
 		case name == "Method" || name == "MethodFunc":
 			m, ok := constString(info, arg(0))
 			if ok {
 				reg.method = strings.ToUpper(m)
 			}
 			reg.path, reg.pathOK = constString(info, arg(1))
+			reg.handlerAt = 2
 		case name == "Mount":
 			reg.method = "*"
 			reg.path, reg.pathOK = constString(info, arg(0))
@@ -442,8 +449,53 @@ func (a *analyzer) matchRegistration(lf *loadedFile, call *ast.CallExpr) (routeR
 		pat, ok := constString(info, arg(0))
 		reg.method, reg.path = splitMuxPattern(pat)
 		reg.pathOK = ok
+		reg.handlerAt = 1
 	}
 	return reg, true
+}
+
+// registrationHash hashes a registration's own code, its handler arguments (inline function literals included), so a
+// function registering many routes changes only those whose code changed (`Contract.body_hash`).
+func (a *analyzer) registrationHash(call *ast.CallExpr, reg routeRegistration) string {
+	if reg.handlerAt <= 0 || reg.handlerAt >= len(call.Args) {
+		return ""
+	}
+	parts := make([]string, 0, len(call.Args)-reg.handlerAt)
+	for _, e := range call.Args[reg.handlerAt:] {
+		parts = append(parts, a.printNode(e))
+	}
+	return bodyHash(parts...)
+}
+
+// handlerIDs returns the symbols whose code answers a registration: each handler argument naming a function or method
+// of the repository, and the registering function itself for an inline function literal. Other expressions (a call
+// that returns a handler, a field holding one) name no symbol.
+func (w *fileWalk) handlerIDs(call *ast.CallExpr, reg routeRegistration) []string {
+	out := []string{}
+	if reg.handlerAt <= 0 || reg.handlerAt >= len(call.Args) {
+		return out
+	}
+	for _, e := range call.Args[reg.handlerAt:] {
+		id := ""
+		switch x := ast.Unparen(e).(type) {
+		case *ast.FuncLit:
+			if w.source != "" && !strings.HasSuffix(w.source, "#<package>") {
+				id = w.source
+			}
+		case *ast.Ident:
+			if fn, ok := w.info.Uses[x].(*types.Func); ok {
+				id = w.a.objectID(fn)
+			}
+		case *ast.SelectorExpr:
+			if fn, ok := w.info.Uses[x.Sel].(*types.Func); ok {
+				id = w.a.objectID(fn)
+			}
+		}
+		if id != "" && !containsStr(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // emitRegistration records route defines for a registration in this file and in every contributor.
@@ -468,13 +520,21 @@ func (a *analyzer) emitRegistration(w *fileWalk, call *ast.CallExpr, reg routeRe
 	if reg.subtree && (len(tail) == 0 || tail[len(tail)-1] != "**") {
 		tail = append(tail, "**")
 	}
+	handlers := w.handlerIDs(call, reg)
+	code := a.registrationHash(call, reg)
 	for _, b := range bases {
 		key := append([]string{method}, b.segs...)
 		key = append(key, tail...)
-		w.addContract("route", httpOwner, key, "define", sp, false)
+		own := a.makeContract(lf.rel, "route", httpOwner, key, "define", sp, false)
+		own.Handlers = handlers
+		own.BodyHash = code
+		w.out.Contracts = append(w.out.Contracts, own)
 		for file := range b.contrib {
 			if file != lf.rel {
-				a.remoteContracts[file] = append(a.remoteContracts[file], a.makeContract(file, "route", httpOwner, key, "define", sp, false))
+				remote := a.makeContract(file, "route", httpOwner, key, "define", sp, false)
+				remote.Handlers = handlers
+				remote.BodyHash = code
+				a.remoteContracts[file] = append(a.remoteContracts[file], remote)
 			}
 		}
 	}
@@ -526,18 +586,27 @@ func clientCall(info *types.Info, call *ast.CallExpr) (method ast.Expr, fixed st
 
 const dynMark = "\x00"
 
-// urlTemplate renders a URL expression with dynMark for every part that is not a constant.
+// urlTemplate renders a URL expression with dynMark for every part that is not a constant. A local variable
+// bound once stands for its value (bindings.go).
 func (a *analyzer) urlTemplate(info *types.Info, e ast.Expr) string {
-	if e == nil {
+	return a.urlTemplateDepth(info, e, 0)
+}
+
+func (a *analyzer) urlTemplateDepth(info *types.Info, e ast.Expr, depth int) string {
+	if e == nil || depth > 16 {
 		return dynMark
 	}
 	if s, ok := constString(info, e); ok {
 		return s
 	}
 	switch x := ast.Unparen(e).(type) {
+	case *ast.Ident:
+		if v := a.boundValue(info, x); v != ast.Expr(x) {
+			return a.urlTemplateDepth(info, v, depth+1)
+		}
 	case *ast.BinaryExpr:
 		if x.Op == token.ADD {
-			return a.urlTemplate(info, x.X) + a.urlTemplate(info, x.Y)
+			return a.urlTemplateDepth(info, x.X, depth+1) + a.urlTemplateDepth(info, x.Y, depth+1)
 		}
 	case *ast.SelectorExpr:
 		// httptest.Server.URL is the in-process app's own base URL.
@@ -651,43 +720,20 @@ func methodOf(info *types.Info, e ast.Expr) string {
 	return "*"
 }
 
-// emitClientRead records route reads for one HTTP client call.
+// emitClientRead records route reads for one HTTP client call. Its method and URL were resolved before the walk
+// (bindings.go): reads at this call are emitted here; reads through a helper are emitted at the helper's calls.
 func (a *analyzer) emitClientRead(w *fileWalk, call *ast.CallExpr, methodExpr ast.Expr, fixed string, urlExpr ast.Expr) {
-	info := w.lf.pkg.TypesInfo
-	sp := a.spanOf(w.lf.rel, call)
-	type pair struct {
-		method string
-		tmpl   string
-	}
-	var pairs []pair
-	resolveMethod := func(e ast.Expr) string {
-		if fixed != "" {
-			return fixed
-		}
-		return methodOf(info, e)
-	}
-	if rows, ok := a.tableRows(w.lf, urlExpr, methodExpr); ok {
-		for _, r := range rows {
-			m := fixed
-			if m == "" {
-				m = r.method
+	if res, ok := a.binds.memo[call]; ok && res.ok {
+		for _, p := range res.pairs {
+			if p.site == call {
+				a.emitPair(w, p)
 			}
-			pairs = append(pairs, pair{m, r.url})
 		}
-	} else {
-		pairs = append(pairs, pair{resolveMethod(methodExpr), a.urlTemplate(info, urlExpr)})
+		return
 	}
-	for _, p := range pairs {
-		segs, ok, external := readSegments(p.tmpl)
-		if external {
-			continue
-		}
-		if !ok {
-			w.addUncertainty(strPtr(symID(w.lf.rel, "*")), "dynamic_route_read", "request URL has no static path: "+a.snippet(urlExpr), sp)
-			continue
-		}
-		w.addContract("route", httpOwner, append([]string{p.method}, segs...), "read", sp, false)
-	}
+	// Some value could carry another path: a scoped uncertainty, at the request.
+	sp := a.spanOf(w.lf.rel, call)
+	w.addUncertainty(strPtr(symID(w.lf.rel, "*")), "dynamic_route_read", "request URL has no static path: "+a.snippet(urlExpr), sp)
 }
 
 type tableRow struct{ method, url string }

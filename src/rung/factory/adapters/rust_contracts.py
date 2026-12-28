@@ -62,6 +62,7 @@ from rung.factory.adapters.rust import (
     _load_rust_parser,
     _node_pos0,
     _ParsedRustFile,
+    _pos0_to_byte,
     _split_top_level_csv,
     _strip_quotes,
     _truncate_detail,
@@ -280,9 +281,15 @@ def _string_value(node: Any | None, code: _Code) -> str | None:
 class _Ctx:
     """Crate-wide indices shared by every pass."""
 
-    def __init__(self, parsed_files: Mapping[str, _ParsedRustFile], resolved: Mapping[tuple[str, int, int], str]):
+    def __init__(
+        self,
+        parsed_files: Mapping[str, _ParsedRustFile],
+        resolved: Mapping[tuple[str, int, int], str],
+        unanswered: Mapping[tuple[str, int, int], str],
+    ):
         self.files = parsed_files
         self.resolved = resolved
+        self.unanswered = unanswered
         self._macro_cache: dict[tuple[int, int, int, str], list[tuple[Any, _Code]]] = {}
         self._trees: list[Any] = []
         self.fns: dict[str, _Fn] = {}
@@ -397,6 +404,9 @@ class _Binding:
     code: _Code
     end: int
     type_node: Any | None
+    # The block a `let` binds in (start, end): it is visible only to uses inside it (2026-12-21 review: a `let` in an
+    # inner block was read at a use after the block, a wrong route read). Unscoped for an assignment.
+    scope: tuple[int, int] | None = None
 
 
 @dataclass
@@ -432,7 +442,36 @@ class _Fn:
         ret = fn_node.child_by_field_name("return_type")
         self.return_text = "".join(code.text(ret).split()) if ret is not None else ""
         self._bindings: list[_Binding] | None = None
+        self._rebound: frozenset[str] | None = None
         self.sources: list[_Source] = []
+
+    def param_index(self, name: str) -> int | None:
+        """The parameter `name` is, unless the body binds that name again in a pattern the bindings don't track (a
+        `for`, closure, `match` arm, `if let`/`while let` or destructuring `let`): then a use of it may be that other
+        binding, so it is not read as the parameter (2026-12-21 review: a shadowing loop variable was read as the
+        caller's literal path, a wrong route read)."""
+        if name not in self.params:
+            return None
+        if self._rebound is None:
+            names: set[str] = set()
+            for node, c in self.ctx.walk(self.body, self.code):
+                pat: Any = None
+                if node.type in ("for_expression", "let_condition", "match_arm"):
+                    pat = node.child_by_field_name("pattern")
+                elif node.type == "closure_expression":
+                    pat = node.child_by_field_name("parameters")
+                elif node.type == "let_declaration":
+                    p = node.child_by_field_name("pattern")
+                    pat = p if p is not None and p.type != "identifier" else None
+                if pat is not None:
+                    stack = [pat]
+                    while stack:
+                        n = stack.pop()
+                        if n.type in ("identifier", "shorthand_field_identifier"):  # `Foo { uri }` binds `uri`
+                            names.add(c.text(n).strip())
+                        stack.extend(n.children)
+            self._rebound = frozenset(names)
+        return None if name in self._rebound else self.params[name][0]
 
     @property
     def bindings(self) -> list[_Binding]:
@@ -442,6 +481,7 @@ class _Fn:
                 if node.type == "let_declaration":
                     pat = node.child_by_field_name("pattern")
                     if pat is not None and pat.type == "identifier":
+                        block = node.parent
                         out.append(
                             _Binding(
                                 c.text(pat).strip(),
@@ -449,6 +489,7 @@ class _Fn:
                                 c,
                                 c.end(node),
                                 node.child_by_field_name("type"),
+                                (c.start(block), c.end(block)) if block is not None and block.type == "block" else None,
                             )
                         )
                 elif node.type == "assignment_expression":
@@ -465,7 +506,7 @@ class _Fn:
         for b in self.bindings:
             if b.end > before:
                 break
-            if b.name == name:
+            if b.name == name and (b.scope is None or b.scope[0] <= before < b.scope[1]):
                 found = b
         return found
 
@@ -494,8 +535,11 @@ def _eval_str(node: Any | None, code: _Code, fn: _Fn | None, ctx: _Ctx, depth: i
             b = fn.lookup(name, code.start(node))
             if b is not None:
                 return _eval_str(b.value, b.code, fn, ctx, depth + 1)
+            idx = fn.param_index(name)
+            if idx is not None:
+                return [("param", str(idx))]
             if name in fn.params:
-                return [("param", str(fn.params[name][0]))]
+                return list(_DYN)
         return _eval_const(ctx.resolve(node, code), ctx, depth)
     if t == "scoped_identifier":
         return _eval_const(ctx.resolve(node.child_by_field_name("name"), code), ctx, depth)
@@ -571,8 +615,8 @@ def _eval_format(mac: Any, code: _Code, fn: _Fn | None, ctx: _Ctx, depth: int) -
             b = fn.lookup(spec, code.start(mac))
             if b is not None:
                 out.extend(_eval_str(b.value, b.code, fn, ctx, depth + 1))
-            elif spec in fn.params:
-                out.append(("param", str(fn.params[spec][0])))
+            elif fn.param_index(spec) is not None:
+                out.append(("param", str(fn.param_index(spec))))
             else:
                 out.extend(_DYN)
         else:
@@ -2083,18 +2127,186 @@ class _Helper:
     method: _Piece
     uri: list[_Piece]
     returns_json: bool
+    fid: str = ""
 
 
-def _substitute(pieces: list[_Piece], args: list[list[_Piece]]) -> list[_Piece]:
+def _substitute(pieces: list[_Piece], args: list[list[_Piece]], keep_params: bool = False) -> list[_Piece]:
+    """A helper's pieces at one call: its parameters become the call's arguments. A caller's own parameter in an
+    argument stays a parameter with `keep_params` (the caller is then a helper too), else it is unknown."""
     out: list[_Piece] = []
     for k, v in pieces:
         if k == "param":
             i = int(v)
             sub = args[i] if i < len(args) else list(_DYN)
-            out.extend(("dyn", "") if sk == "param" else (sk, sv) for sk, sv in sub)
+            out.extend(("dyn", "") if sk == "param" and not keep_params else (sk, sv) for sk, sv in sub)
         else:
             out.append((k, v))
     return out
+
+
+# How many helpers deep a request path is followed (2026-12-21: test files wrap the request builder in 2-3 helpers,
+# `get(app, uri)` -> `send(app, GET, uri)`). Past it, a helper's caller passing its own parameter is a scoped
+# `dynamic_route_read`, as before.
+_MAX_HELPER_HOPS = 4
+
+
+def _descendants(node: Any, kind: str) -> Iterator[Any]:
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if n.type == kind:
+            yield n
+        stack.extend(n.children)
+
+
+_PATTERN_NON_BINDING = frozenset({"scoped_identifier", "scoped_type_identifier", "type_identifier", "generic_type"})
+
+
+def _pattern_binds(pat: Any | None, name: str, text: Any) -> bool:
+    """Whether a pattern binds `name`: an identifier in a binding position, or a struct pattern's shorthand field
+    (`Foo { name }`). Paths and types inside a pattern bind nothing (`get_h::Kind::A`, the `Some` of `Some(x)`, a
+    parameter's type): counting them would hide a real use of a fn of that name (2026-12-21 review)."""
+    if pat is None:
+        return False
+    stack = [pat]
+    while stack:
+        n = stack.pop()
+        if n.type in ("identifier", "shorthand_field_identifier"):
+            if text(n) == name:
+                return True
+            continue
+        if n.type in _PATTERN_NON_BINDING:
+            continue
+        if n.type in ("tuple_struct_pattern", "struct_pattern"):
+            ctor = n.child_by_field_name("type")
+            stack.extend(ch for ch in n.children if ch != ctor)
+        elif n.type == "match_pattern":  # a match guard (`if ..`) is an expression, never a binding
+            guard = n.child_by_field_name("condition")
+            stack.extend(ch for ch in n.children if ch != guard)
+        elif n.type == "parameter":
+            stack.extend(ch for ch in (n.child_by_field_name("pattern"),) if ch is not None)
+        else:
+            stack.extend(n.children)
+    return False
+
+
+def _in_binding_pattern(n: Any) -> bool:
+    """Whether identifier `n` sits in a binding position: the pattern of a `let`, `for`, `match` arm, `if let` or
+    `while let`, a parameter, or a closure's parameters (a name being bound there is never a use)."""
+    child, cur = n, n.parent
+    while cur is not None and cur.type not in ("block", "function_item", "source_file"):
+        if cur.type == "match_pattern" and child == cur.child_by_field_name("condition"):
+            return False  # a match guard is an expression: a name in it is a use
+        if cur.type in ("let_declaration", "for_expression", "match_arm", "let_condition", "parameter"):
+            return bool(cur.child_by_field_name("pattern") == child)
+        if cur.type == "closure_expression":
+            return bool(cur.child_by_field_name("parameters") == child)
+        child, cur = cur, cur.parent
+    return False
+
+
+def _local_visible(n: Any, name: str, text: Any) -> bool:
+    """Whether a local binding of `name` is visible at identifier `n` (lexical scope, up to the enclosing fn): an
+    earlier `let` in an enclosing block (not the `let` the use sits in), the pattern of an enclosing `for`, closure,
+    `match` arm or `if let`/`while let`, or a parameter of the enclosing fn. Bindings the parse doesn't show (inside a
+    macro's token tree) are not seen, so such a use counts as a possible fn value (fail closed)."""
+    child, cur = n, n.parent
+    while cur is not None:
+        t = cur.type
+        if t == "block":
+            for sib in cur.children:
+                if sib.start_byte >= child.start_byte:
+                    break
+                if sib.type == "let_declaration" and _pattern_binds(sib.child_by_field_name("pattern"), name, text):
+                    return True
+        elif t == "for_expression" and child == cur.child_by_field_name("body"):
+            if _pattern_binds(cur.child_by_field_name("pattern"), name, text):
+                return True
+        elif t == "closure_expression" and child == cur.child_by_field_name("body"):
+            if _pattern_binds(cur.child_by_field_name("parameters"), name, text):
+                return True
+        elif t == "match_arm" and child != cur.child_by_field_name("pattern"):
+            if _pattern_binds(cur.child_by_field_name("pattern"), name, text):
+                return True
+        elif t in ("if_expression", "while_expression") and child in (
+            cur.child_by_field_name("consequence"),
+            cur.child_by_field_name("body"),
+        ):
+            cond = cur.child_by_field_name("condition")
+            lets = _descendants(cond, "let_condition") if cond is not None else iter(())
+            if any(_pattern_binds(lc.child_by_field_name("pattern"), name, text) for lc in lets):
+                return True
+        elif t == "function_item":
+            params = cur.child_by_field_name("parameters")
+            return params is not None and any(
+                _pattern_binds(p.child_by_field_name("pattern"), name, text)
+                for p in params.children
+                if p.type == "parameter"
+            )
+        child, cur = cur, cur.parent
+    return False
+
+
+def _block_defines(block: Any, name: str, text: Any) -> bool:
+    """Whether a block has an item or an import of its own that `name` could mean."""
+    for ch in block.children:
+        if ch.type == "use_declaration":
+            if any(n.type == "use_wildcard" or (n.type == "identifier" and text(n) == name) for n in _nodes(ch)):
+                return True
+        elif ch.type.endswith("_item"):
+            own = ch.child_by_field_name("name")
+            if own is not None and text(own) == name:
+                return True
+    return False
+
+
+def _nodes(node: Any) -> Iterator[Any]:
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        yield n
+        stack.extend(n.children)
+
+
+def same_module_fn(pf: _ParsedRustFile, pos0: tuple[int, int]) -> str | None:
+    """The function a plain call `f(..)` at `pos0` must mean, or None when the parse alone doesn't settle it: its own
+    module defines exactly one item `f`, and no local, nested item or import in the enclosing blocks has that name.
+    Rust allows no import of the same name beside it, so an empty answer for such a call isn't an answer."""
+    at = _pos0_to_byte(pf, *pos0)
+    if at is None:
+        return None
+    node = pf.tree.root_node.descendant_for_byte_range(at, at + 1)
+    if node is None or node.type != "identifier" or node.parent is None:
+        return None
+
+    def text(n: Any) -> str:
+        return pf.source_bytes[n.start_byte : n.end_byte].decode("utf-8", "replace")
+
+    parent = node.parent
+    if parent.type == "token_tree":
+        before, after = node.prev_sibling, node.next_sibling
+        if after is None or after.type != "token_tree" or after.text[:1] != b"(":
+            return None
+        if before is not None and text(before) in (".", "::", "fn"):
+            return None
+    elif parent.type not in ("call_expression", "generic_function") or parent.child_by_field_name("function") != node:
+        return None
+    name = text(node)
+    if _local_visible(node, name, text):
+        return None
+    cur = parent
+    while cur.parent is not None and not (cur.type == "declaration_list" and cur.parent.type == "mod_item"):
+        if cur.type == "block" and _block_defines(cur, name, text):
+            return None
+        cur = cur.parent
+    named = [
+        own for ch in cur.children
+        if ch.type.endswith("_item") and (own := ch.child_by_field_name("name")) is not None and text(own) == name
+    ]
+    if len(named) != 1:
+        return None
+    sym = pf.ident_to_sym.get(_node_pos0(pf.line_bytes, named[0]))
+    return sym.id if sym is not None and sym.id in pf.fn_meta else None
 
 
 class _Reads:
@@ -2110,43 +2322,154 @@ class _Reads:
 
     def run(self) -> None:
         pending: list[tuple[_Fn, _ReqSpec, _Code]] = []
+        # A helper's own site: its request, or the call that made it a helper. It is where the request stays a scoped
+        # uncertainty when no resolved call reads it.
+        sites: dict[str, tuple[_Code, Any]] = {}
         for fid in sorted(self.ctx.fns):
             fn = self.ctx.fns[fid]
             for spec, c in _request_sites(fn, self.ctx):
                 uri = _strip_base(spec.uri)
                 if _has_param(uri) or spec.method[0] == "param":
-                    if fid not in self.helpers:
-                        self.helpers[fid] = _Helper(spec.method, uri, "Value" in fn.return_text)
+                    known = self.helpers.get(fid)
+                    if known is None:
+                        self.helpers[fid] = _Helper(spec.method, uri, "Value" in fn.return_text, fid)
+                        sites[fid] = (c, spec.top)
+                    elif (known.method, known.uri) != (spec.method, uri):
+                        self.out.dynamic_read(c, spec.top)  # only the first shape is read at the callers: fail closed
                     continue
                 pending.append((fn, spec, c))
         for fn, spec, c in pending:
             self._emit_request(fn, spec.method, spec.uri, spec.anchor, spec.top, c)
         if self.helpers:
-            for fid in sorted(self.ctx.fns):
-                fn = self.ctx.fns[fid]
-                for node, c in self.ctx.walk(fn.body, fn.code):
-                    if node.type != "call_expression":
+            # A caller that passes its own parameter into a helper's path or method is a helper too, up to
+            # _MAX_HELPER_HOPS deep; the request is read at the call where every piece is known.
+            depth = {fid: 1 for fid in self.helpers}
+            for _ in range(_MAX_HELPER_HOPS - 1):
+                grown = False
+                for fid, fn, node, c, helper, method, args in list(self._helper_calls()):
+                    uri = _substitute(helper.uri, args, keep_params=True)
+                    if fid in self.helpers or not (_has_param(uri) or method[0] == "param"):
                         continue
-                    target = self.ctx.resolve(_call_target_name_node(node.child_by_field_name("function")), c)
-                    helper = self.helpers.get(target) if target is not None and target != fid else None
-                    if helper is None or target is None:
-                        continue
-                    args = _call_args(node)
-                    hfn = self.ctx.fns[target]
-                    if hfn.has_self and _method_call(node) is None:
-                        args = args[1:]
-                    arg_pieces = [_eval_str(a, c, fn, self.ctx) for a in args]
-                    method = helper.method
-                    if method[0] == "param":
-                        i = int(method[1])
-                        method = _eval_method(args[i], c, fn, self.ctx) if i < len(args) else ("dyn", "")
-                        if method[0] == "param":
-                            method = ("dyn", "")
-                    self._emit_request(fn, method, _substitute(helper.uri, arg_pieces), node, node, c, helper)
+                    if depth[helper.fid] < _MAX_HELPER_HOPS:
+                        self.helpers[fid] = _Helper(method, uri, "Value" in fn.return_text, fid)
+                        sites[fid] = (c, node)
+                        depth[fid] = depth[helper.fid] + 1
+                        grown = True
+                if not grown:
+                    break
+            called: set[str] = set()
+            for fid, fn, node, c, helper, method, args in list(self._helper_calls()):
+                called.add(helper.fid)
+                uri = _substitute(helper.uri, args, keep_params=True)
+                if fid in self.helpers and (_has_param(uri) or method[0] == "param"):
+                    mine = self.helpers[fid]
+                    if (mine.method, mine.uri) != (method, uri):
+                        self.out.dynamic_read(c, node)  # a second, differently shaped call: not read at the callers
+                    continue  # read at this helper's own callers
+                if method[0] == "param":
+                    method = ("dyn", "")
+                self._emit_request(fn, method, _substitute(helper.uri, args), node, node, c, helper)
+            self._unanswered_helper_calls()
+            # A helper whose name is used other than as a call (as a value, or in a macro the walker can't see into),
+            # whether or not it is also called, sends requests no call shows: its request stays a scoped
+            # uncertainty at its own site. One used only in calls is read at them; one never used sends nothing.
+            value_names = self._value_names()
+            for hid in sorted(self.helpers):
+                name_node = self.ctx.fns[hid].node.child_by_field_name("name")
+                name = self.ctx.fns[hid].code.text(name_node).strip() if name_node is not None else None
+                if hid in sites and (name is None or name in value_names):
+                    self.out.dynamic_read(*sites[hid])
+
         for fid in sorted(self.ctx.fns):
             fn = self.ctx.fns[fid]
             self._to_value_sources(fn)
             self._json_reads(fn)
+
+    def _unanswered_helper_calls(self) -> None:
+        """A call to a helper that rust-analyzer didn't answer for sends a request we can't read: unsure, not absent."""
+        for fid in sorted(self.ctx.fns):
+            fn = self.ctx.fns[fid]
+            for node, c in self.ctx.walk(fn.body, fn.code):
+                name = _call_target_name_node(node.child_by_field_name("function")) if node.type == "call_expression" \
+                    else None
+                if name is not None and self.ctx.unanswered.get((c.rel, *c.pos0(name))) in self.helpers:
+                    self.out.dynamic_read(c, node)
+
+    def _value_names(self) -> set[str]:
+        """Every name the crate may use as a fn value: an identifier other than a call's callee (`f(..)`, `a::f(..)`,
+        or a name followed by `(..)` in a macro's token tree), a fn's, module's or parameter's own name, a path's
+        leading segment, or a use of a local binding visible at that spot (a local shadows a fn of that name). An
+        import alias used as a value counts as its original name. A syntactic scan: it only adds uncertainty."""
+        names: set[str] = set()
+        aliases: dict[str, str] = {}
+        for rel in sorted(self.ctx.files):
+            pf = self.ctx.files[rel]
+            src = pf.source_bytes
+
+            def text(n: Any, src: bytes = src) -> str:
+                return src[n.start_byte : n.end_byte].decode("utf-8", "replace")
+
+            stack = [pf.tree.root_node]
+            while stack:
+                n = stack.pop()
+                if n.type == "use_declaration":
+                    for clause in _descendants(n, "use_as_clause"):
+                        path, alias = clause.child_by_field_name("path"), clause.child_by_field_name("alias")
+                        if path is not None and alias is not None:
+                            last = path.child_by_field_name("name") if path.type == "scoped_identifier" else path
+                            aliases[text(alias)] = text(last) if last is not None else ""
+                    continue
+                stack.extend(n.children)
+                if n.type != "identifier" or self._called_or_defined(n) or _in_binding_pattern(n):
+                    continue
+                if not _local_visible(n, text(n), text):
+                    names.add(text(n))
+        names.update(aliases[a] for a in list(names) if a in aliases)
+        return names
+
+    @staticmethod
+    def _called_or_defined(n: Any) -> bool:
+        """Whether identifier `n` can't be a fn used as a value: a fn's or module's own name, a path's leading segment,
+        or the callee of a call: `f(..)`, `a::f(..)`, or, inside a macro's token tree (`assert_eq!(f(..), ..)`), a
+        name followed by a parenthesised token tree."""
+        parent, at = n.parent, n
+        if parent is None:
+            return False
+        if parent.type in ("function_item", "mod_item"):
+            return bool(parent.child_by_field_name("name") == n)
+        if parent.type == "parameter" and parent.child_by_field_name("pattern") == n:
+            return True  # a parameter's own name (also in a trait's bodiless `fn` signature) binds, never uses
+        if parent.type in ("scoped_identifier", "scoped_type_identifier") and parent.child_by_field_name("path") == n:
+            return True  # a module or type segment of a path (`tags::service::X`), never the fn itself
+        if parent.type == "token_tree":
+            nxt = n.next_sibling
+            return nxt is not None and nxt.type == "token_tree" and nxt.text[:1] == b"("
+        if parent.type == "scoped_identifier" and parent.child_by_field_name("name") == n:
+            parent, at = parent.parent, parent
+        return parent is not None and parent.type == "call_expression" and parent.child_by_field_name("function") == at
+
+    def _helper_calls(self) -> Iterator[tuple[str, _Fn, Any, _Code, _Helper, _Piece, list[list[_Piece]]]]:
+        """Every call to a known helper: the caller, the call, the helper, and the method and path arguments as the
+        caller sees them (its own parameters stay parameters)."""
+        for fid in sorted(self.ctx.fns):
+            fn = self.ctx.fns[fid]
+            for node, c in self.ctx.walk(fn.body, fn.code):
+                if node.type != "call_expression":
+                    continue
+                target = self.ctx.resolve(_call_target_name_node(node.child_by_field_name("function")), c)
+                helper = self.helpers.get(target) if target is not None and target != fid else None
+                if helper is None or target is None:
+                    continue
+                args = _call_args(node)
+                hfn = self.ctx.fns[target]
+                if hfn.has_self and _method_call(node) is None:
+                    args = args[1:]
+                arg_pieces = [_eval_str(a, c, fn, self.ctx) for a in args]
+                method = helper.method
+                if method[0] == "param":
+                    i = int(method[1])
+                    method = _eval_method(args[i], c, fn, self.ctx) if i < len(args) else ("dyn", "")
+                yield fid, fn, node, c, helper, method, arg_pieces
 
     def _emit_request(
         self,
@@ -2461,14 +2784,16 @@ def _enclosing_let(node: Any) -> Any | None:
 def extract_rust_contracts(
     parsed_files: Mapping[str, _ParsedRustFile],
     resolved_defs: Mapping[tuple[str, int, int], str],
+    unanswered: Mapping[tuple[str, int, int], str],
 ) -> tuple[dict[str, list[Contract]], dict[str, list[Uncertainty]], set[tuple[str, int, int]]]:
     """Axum route and Serde wire contracts for a whole crate.
 
     `resolved_defs` maps a query site `(rel_path, line0, utf16_col)` to the in-crate symbol rust-analyzer resolved it
-    to. Returns `(contracts_by_file, uncertainties_by_file, static_route_stmt_spans)`; the spans are
+    to; `unanswered` maps a call site it gave no answer for to the function the call must mean (`same_module_fn`).
+    Returns `(contracts_by_file, uncertainties_by_file, static_route_stmt_spans)`; the spans are
     `(rel_path, start_byte, end_byte)` of pure static registrations to leave out of router-builder body hashes.
     """
-    ctx = _Ctx(parsed_files, resolved_defs)
+    ctx = _Ctx(parsed_files, resolved_defs, unanswered)
     out = _Out()
     serde = _Serde(ctx)
 

@@ -33,6 +33,17 @@ Run all five stacks:
 uv run --frozen python -m tests.factory.grounding.runner
 ```
 
+### Reading it
+
+The scorecard counts what Rung really did, whether or not a miss is a known gap:
+
+- **Merges that break** pass every test alone and fail once merged. Rung can stop one for certain (`held`), ask the
+  branch's agent (`asked`), or send it to verification on its own (`verify`). `MISSED` means it said nothing.
+- **Merges that are safe** should be `let through`. `verify` costs time. `HELD` or `ASKED` is a false alarm.
+- In the grid, `*` marks a known gap, `!` a surprise that fails `--check`, and `-` a case not planted on that app.
+
+Every surprise and every known gap is then listed with its reason.
+
 Run a single stack:
 
 ```powershell
@@ -68,7 +79,8 @@ Witness dependencies live outside the repository in `<rung-cache>/grounding-deps
   `<deps>/ts-react/node_modules`.
 - `ts-express` (no lockfile): in the checkout, `npm install --no-package-lock`, then move `node_modules` to
   `<deps>/ts-express/node_modules`.
-- `go-gin`: none beyond the Go module cache; `rust-axum`: below.
+- `go-gin`: the Go module cache and a C compiler, because its SQLite driver uses cgo. Without one on Windows, set
+  `CGO_ENABLED=1` and `CC="<path to zig.exe> cc"` (the `ziglang` Python package has it). `rust-axum`: below.
 
 `ts-react`'s witnesses need Node 24 or older: on Node 25+ the test DOM sees Node's own `localStorage` global and fails
 with "Cannot read properties of undefined (reading 'getItem')". Put an older `node` first on `PATH` for that run.
@@ -94,13 +106,29 @@ uv run --frozen python -m tests.factory.grounding.witness --stack py-fastapi
 uv run --frozen python -m tests.factory.grounding.witness --all
 ```
 
+One test run may take 120 seconds. Add `--timeout 900` for a first Rust or Go build, or on a busy machine. On Windows, set
+`PYTHONUTF8=1` for `py-fastapi`: the app reads its email templates in the system's own encoding.
+
 If you regenerate a bundle with `make_branches.py`, remember to re-run `witness.py` afterwards so `witnesses/summary.json` matches the new `application.bundle` and `oracle.json` digests.
+
+---
+
+### Learned cases
+
+A case with `learned_from` repeats a clash, a miss or a false alarm recorded in a factory run, and names that run. The
+change on each side is one an agent could reasonably make: a page size, an error message, a moved module, a shared
+setting. Two rules apply when you add one:
+
+- Decide its expected outcome from the policy in section 3 before looking at Rung's answer. A case Rung gets wrong goes
+  into `known_gaps.json` with its reason, not into the oracle with a softer outcome.
+- Add its branches after all the others in `make_branches.py`. Commit times follow that order, so older branches keep
+  their SHAs.
 
 ---
 
 ## 3. `oracle.json` vs `known_gaps.json`
 
 - **`oracle.json` is immutable ground truth.** Never weaken an expected outcome in `oracle.json` to hide a Rung miss or false hold. Any edit to `oracle.json` or `application.bundle` invalidates the SHA-256 digests recorded in `witnesses/summary.json`, causing `test_witness_summary_matches_oracle_and_bundle` to fail until witnesses are re-verified.
-- **An expected outcome changes only by a recorded policy decision of the project owner, never to hide a miss**, and the witnesses are then re-run. The ground truth (`ground_truth`, the witness tests) never changes. So far: policy (b), 2026-12-17: `behaviour_direct` (a function's body changed, met by a new direct call) expects `serialize`, not `hold`, because in replays of 104 real factory attempts that rule held 2 real clashes and 2 harmless merges, and a hold must be certain. Zero false holds, 2026-12-19 (Larry: "false holds are the enemy, cannot have any"; "uncertain is ok"): `default` meetings are serialized, never held, so every stack's `default_collision` case expects `serialize` and its `mixed_collision_queue` lists `work/default-use` under `expected_serialized_refs`; the witnesses were re-run.
+- **An expected outcome changes only by a recorded policy decision of the project owner, never to hide a miss**, and the witnesses are then re-run. The ground truth (`ground_truth`, the witness tests) never changes. So far: policy (b), 2026-12-17: `behaviour_direct` (a function's body changed, met by a new direct call) expects `serialize`, not `hold`, because in replays of 104 real factory attempts that rule held 2 real clashes and 2 harmless merges, and a hold must be certain. Zero false holds, 2026-12-19 (a hold must be certain; uncertain is fine): `default` meetings are serialized, never held, so every stack's `default_collision` case expects `serialize` and its `mixed_collision_queue` lists `work/default-use` under `expected_serialized_refs`; the witnesses were re-run. Value questions, 2026-12-21 (ask by default, strict as a setting): Rung asks the branch's agent about a changed value it relies on, so on `ts-react` and `ts-express`, the two stacks whose adapter reads values, `default_collision`, `behaviour_direct` and `behaviour_indirect` expect `ask`. Such a case is planned with `left` as the base and `value_changes="ask"`, and needs exactly one question, on the expected target, with `expected_old` and `expected_new` where both values are known. Every `clear` case is planned that way as well and must get no question. The other stacks keep `serialize` until their adapters record values.
 - **`known_gaps.json` tracks current Rung stabilization items.** Items listed by `item_id` (`case:<id>`, `queue:<id>`, or `gate:<id>`) are marked `pytest.xfail(strict=True, reason=..., raises=AssertionError)` in `tests/factory/test_grounding.py` and tagged `[known_gap]` in the runner output.
 - **Cheap gap promotion:** Editing `known_gaps.json` does **not** invalidate `witnesses/summary.json`. When a fix in `src/rung/factory/` resolves a tracked gap, `pytest tests/factory/test_grounding.py` immediately reports an `XPASS(strict)` failure—delete that entry from `known_gaps.json` to promote the case to a permanent hard regression gate.

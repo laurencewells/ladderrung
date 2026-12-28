@@ -453,6 +453,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--root", type=Path, default=_DEFAULT_GROUNDING_ROOT, help="Grounding fixtures root.")
     parser.add_argument("--deps-dir", type=Path, default=None, help="External per-stack dependencies directory.")
     parser.add_argument("--worktree-dir", type=Path, default=None, help="External scratch worktree root.")
+    parser.add_argument("--timeout", type=float, default=120.0, metavar="SECONDS",
+                        help="Limit for one test run (default 120; a first Rust or Go build needs more).")
     return parser
 
 
@@ -479,6 +481,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             s_dir,
             deps_root=ns.deps_dir,
             worktree_root=ns.worktree_dir,
+            timeout_s=ns.timeout,
         )
         summary_path = s_dir / "witnesses" / "summary.json"
         print(f"witness [{summary.stack}]: verified {len(summary.cases)} case(s) -> {summary_path}")

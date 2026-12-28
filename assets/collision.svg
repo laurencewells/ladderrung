@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 450" role="img" aria-label="Two agent branches leave main. Alice changes the default of price. Bob adds total, which calls price, in another file. Git merges them cleanly; Rung's gate blocks the second merge.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 450" role="img" aria-label="Two agent branches leave main. Alice makes price need a second argument, discount. Bob adds total, which calls price(x), in another file. Git merges them cleanly; Rung's gate blocks the second merge.">
   <title>Two agent branches can merge cleanly and still break main</title>
   <style>
     .lbl { font: 600 15px "Avenir Next", "Segoe UI", "Helvetica Neue", Arial, sans-serif; fill: #1B2A41; }
@@ -22,8 +22,8 @@
   <path d="M110 160 C170 160 170 70 230 70 H660 C720 70 720 160 780 160" stroke="#1F7A6D" stroke-width="3.5" fill="none" stroke-linecap="round"/>
   <text class="lbl" x="240" y="52" style="fill:#1F7A6D">agent/alice</text>
   <circle cx="420" cy="70" r="9" fill="#1F7A6D"/>
-  <text class="code" x="438" y="64" style="fill:#1F7A6D">price(discount=0.1)</text>
-  <text class="lbl small" x="438" y="96">was discount=0</text>
+  <text class="code" x="438" y="64" style="fill:#1F7A6D">price(x, discount)</text>
+  <text class="lbl small" x="438" y="96">was price(x)</text>
 
   <!-- bob -->
   <path d="M150 160 C210 160 210 250 270 250 H660 C720 250 720 160 780 160" stroke="#7A3E6D" stroke-width="3.5" fill="none" stroke-linecap="round"/>
@@ -48,6 +48,6 @@
   <text class="lbl small" x="50" y="388">Different files, no textual conflict.</text>
   <text class="lbl small" x="50" y="408">CI passed on each branch alone.</text>
   <text class="head" x="470" y="362">rung factory gate: block</text>
-  <text class="lbl small" x="470" y="388">alice changes the default of price, and bob's total</text>
-  <text class="lbl small" x="470" y="408">relies on it. bob's retry gets a ticket saying so.</text>
+  <text class="lbl small" x="470" y="388">alice makes discount required, and bob's total</text>
+  <text class="lbl small" x="470" y="408">calls price(x). bob's retry gets a ticket saying so.</text>
 </svg>

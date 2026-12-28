@@ -895,7 +895,7 @@ def test_pre_existing_references_count_only_inside_symbols_b_changed() -> None:
     # A changes `fmt`'s body and `parse`'s interface. B edits one function of a caller file. Pre-existing calls in
     # B's untouched code (and at module level) were in the base, so A's own verification covers them: no
     # collision. A call B added collides (a hold). A pre-existing call B left unchanged inside a function it edited
-    # is not proof (2026-12-17, Larry: a hold must be certain; 3 of the replays' 9 false holds): it is an
+    # is not proof (2026-12-17, policy: a hold must be certain; 3 of the replays' 9 false holds): it is an
     # `uncertain` meeting, so the pair goes to serialized verification instead of a hold.
     lib, app = "src/lib.ts", "src/app.ts"
     fmt_id, parse_id = f"ts:{lib}#fmt", f"ts:{lib}#parse"

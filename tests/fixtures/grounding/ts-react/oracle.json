@@ -25,7 +25,19 @@
     "work/explicit-arg": "Control explicit arg: useExplicitPreview calls useDisclosure(false)",
     "work/additive-use": "Control additive optional: reads Discussion.title and body without subtitle",
     "work/sibling-route-use": "Control sibling route consumer: calls existing GET /discussions endpoint",
-    "work/unrelated": "Control unrelated: update Head defaultTitle to Bulletproof Discussions"
+    "work/unrelated": "Control unrelated: update Head defaultTitle to Bulletproof Discussions",
+    "work/module-move-def": "Moved module: src/utils/format.ts becomes src/utils/date.ts, with every importer updated",
+    "work/http-page-size-def": "Behaviour over HTTP: GET /discussions returns pages of 25 instead of 10",
+    "work/ambient-config-def": "Shared settings: every query now retries twice (queryConfig.queries.retry false -> 2)",
+    "work/policy-def": "Policy table: only admins may delete comments (POLICIES['comment:delete'])",
+    "work/same-value-def": "Control same value: the 'discussions' query key moves into a named constant",
+    "work/unused-part-def": "Control unused part: the profile page moves to /app/account (paths.app.profile)",
+    "work/module-move-use": "Moved module consumer: new code imports formatDate from @/utils/format",
+    "work/http-page-size-use": "HTTP behaviour consumer: expects the first page of discussions to hold 10",
+    "work/ambient-config-use": "Shared settings consumer: shows an error as soon as the discussions request fails",
+    "work/policy-use": "Policy table consumer: a comment's author may delete it, read through POLICIES['comment:delete']",
+    "work/same-value-use": "Control same value consumer: invalidates the key getDiscussionsQueryOptions returns",
+    "work/unused-part-use": "Control unused part consumer: links to the users page (paths.app.users)"
   },
   "cases": [
     {
@@ -34,13 +46,15 @@
       "left": "work/default-def",
       "right": "work/default-use",
       "ground_truth": "breaks_merged",
-      "expected_outcome": "serialize",
-      "expected_kind": "default",
+      "expected_outcome": "ask",
+      "expected_kind": "",
       "expected_target_substring": "useDisclosure",
       "unrelated_branch": null,
       "witness_test": "src/features/discussions/__tests__/discussion-preview.test.tsx",
       "left_witness_test": "src/hooks/__tests__/use-disclosure.test.ts",
-      "description": "useDisclosure default changes from false to true while useDiscussionPreview calls useDisclosure() expecting false"
+      "description": "useDisclosure default changes from false to true while useDiscussionPreview calls useDisclosure() expecting false",
+      "expected_old": "false",
+      "expected_new": "true"
     },
     {
       "id": "interface_break",
@@ -87,12 +101,14 @@
       "left": "work/behav-def",
       "right": "work/behav-use",
       "ground_truth": "breaks_merged",
-      "expected_outcome": "serialize",
-      "expected_kind": "behaviour",
+      "expected_outcome": "ask",
+      "expected_kind": "",
       "expected_target_substring": "formatDate",
       "unrelated_branch": null,
       "witness_test": "src/utils/__tests__/format-label.test.ts",
-      "description": "formatDate changes output format to YYYY-MM-DD HH:mm while formatCreatedLabel expects long month format Serialized, not held: a changed function body met by a new direct call is not proof (policy (b), 2026-12-17)."
+      "description": "formatDate changes output format to YYYY-MM-DD HH:mm while formatCreatedLabel expects long month format",
+      "expected_old": "'MMMM D, YYYY h:mm A'",
+      "expected_new": "'YYYY-MM-DD HH:mm'"
     },
     {
       "id": "behaviour_indirect",
@@ -100,12 +116,14 @@
       "left": "work/indirect-def",
       "right": "work/indirect-use",
       "ground_truth": "breaks_merged",
-      "expected_outcome": "serialize",
-      "expected_kind": "uncertain",
+      "expected_outcome": "ask",
+      "expected_kind": "",
       "expected_target_substring": "getDiscussions",
       "unrelated_branch": null,
       "witness_test": "src/features/discussions/__tests__/discussion-count.test.tsx",
-      "description": "DiscussionCount -> useDiscussions -> getDiscussionsQueryOptions -> getDiscussions reaches limit=5 body change 3 hops away"
+      "description": "DiscussionCount -> useDiscussions -> getDiscussionsQueryOptions -> getDiscussions reaches limit=5 body change 3 hops away",
+      "expected_old": "not set",
+      "expected_new": "5"
     },
     {
       "id": "scoped_uncertain",
@@ -184,6 +202,90 @@
       "unrelated_branch": null,
       "witness_test": "src/components/seo/__tests__/head.test.tsx",
       "description": "Disjoint Head defaultTitle edit has no semantic interaction with formatDate edit"
+    },
+    {
+      "id": "moved_module",
+      "category": "moved_module",
+      "left": "work/module-move-def",
+      "right": "work/module-move-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "interface",
+      "expected_target_substring": "format",
+      "unrelated_branch": null,
+      "witness_test": "src/features/discussions/__tests__/posted-label.test.ts",
+      "description": "src/utils/format.ts moves to src/utils/date.ts while postedLabel newly imports formatDate from the old path",
+      "learned_from": "TypeScript runs C and D (2026-12-13/14): 8 of run D's 12 broken cases were tests importing a module another task had moved"
+    },
+    {
+      "id": "policy_by_key",
+      "category": "policy_by_key",
+      "left": "work/policy-def",
+      "right": "work/policy-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "ask",
+      "expected_kind": "",
+      "expected_target_substring": "POLICIES",
+      "unrelated_branch": null,
+      "witness_test": "src/features/comments/__tests__/deletable-comments.test.ts",
+      "description": "Only admins may delete comments now, while deletableComments reads POLICIES['comment:delete'] expecting authors may too",
+      "learned_from": "TypeScript run ts-a2 seq 24 (T25/T26): a changed role map read by a string key went through silently"
+    },
+    {
+      "id": "behaviour_over_http",
+      "category": "behaviour_over_http",
+      "left": "work/http-page-size-def",
+      "right": "work/http-page-size-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "behaviour",
+      "expected_target_substring": "discussions",
+      "unrelated_branch": null,
+      "witness_test": "src/features/discussions/__tests__/has-more.test.ts",
+      "description": "GET /discussions returns 25 rows a page instead of 10 while firstPageIsFull expects 10; the two meet only through the route",
+      "learned_from": "TypeScript runs D and E, pair C02/F02: page size 25 on main, 10 expected"
+    },
+    {
+      "id": "shared_settings",
+      "category": "shared_settings",
+      "left": "work/ambient-config-def",
+      "right": "work/ambient-config-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "behaviour",
+      "expected_target_substring": "queryConfig",
+      "unrelated_branch": null,
+      "witness_test": "src/features/discussions/__tests__/discussions-status.test.tsx",
+      "description": "queryConfig.retry goes from false to 2, so DiscussionsStatus shows its error seconds later than its test allows",
+      "learned_from": "TypeScript run C seq 52: queryConfig.retry false -> 2 delayed another task's error state"
+    },
+    {
+      "id": "control_same_value",
+      "category": "control_same_value",
+      "left": "work/same-value-def",
+      "right": "work/same-value-use",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "src/features/discussions/__tests__/invalidate-discussions.test.ts",
+      "description": "The 'discussions' query key moves into a constant with the same value; invalidateDiscussions still matches it",
+      "learned_from": "TypeScript run 2026-12-12 seq 5: a refactor that kept every value was sent to verification"
+    },
+    {
+      "id": "control_unused_part",
+      "category": "control_unused_part",
+      "left": "work/unused-part-def",
+      "right": "work/unused-part-use",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "src/features/users/__tests__/users-link.test.ts",
+      "description": "paths.app.profile changes while usersLink reads only paths.app.users",
+      "learned_from": "TypeScript run ts-a2 seq 26 (T24/T23): both tasks touched `paths`, but not the same path"
     }
   ],
   "queue_scenarios": [

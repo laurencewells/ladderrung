@@ -22,7 +22,7 @@ import io
 import re
 import sys
 import tokenize
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -854,10 +854,13 @@ class AppType:
 
 @dataclass(frozen=True)
 class HttpClientType:
-    """An HTTP client value: `base` is its resolved base URL (None when it has none)."""
+    """An HTTP client value: `base` is its resolved base URL (None when it has none). `base_shadowed`: the base
+    names a value that may hold anything (a parameter, a rebound name), so its reads are scoped uncertainties, not
+    `**` reads (2026-12-22)."""
 
     base: str | None
     base_unresolved: bool
+    base_shadowed: bool = False
 
 
 PyType = (
@@ -1033,6 +1036,138 @@ def _local_top_names(py_paths: Iterable[str], roots: Sequence[str]) -> frozenset
     return frozenset(names)
 
 
+_NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.ListComp, ast.SetComp,
+                  ast.DictComp, ast.GeneratorExp)
+
+
+def _module_rebound_names(tree: ast.Module | None) -> frozenset[str]:
+    """Module-level names that may hold more than one value: bound more than once at module scope (assignments,
+    imports, defs, classes), or bound by a loop, `with`, `except`, walrus (also inside a comprehension), augmented or
+    unpacking target, or `del`, or written by a function through `global`. A star import may rebind any of them
+    (2026-12-22 reviews: `from app.constants import BASE` then `for BASE in ...` is not the constant)."""
+    if tree is None:
+        return frozenset()
+    counts: dict[str, int] = {}
+    star = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Global):
+            for name in node.names:
+                counts[name] = counts.get(name, 0) + 2
+    stack: list[ast.AST] = list(tree.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            counts[node.name] = counts.get(node.name, 0) + 1
+            stack.extend(node.decorator_list)  # evaluated at module scope; the body is its own scope
+            continue
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            for sub in ast.walk(node):  # a walrus in a comprehension binds the enclosing (module) scope
+                if isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
+                    counts[sub.target.id] = counts.get(sub.target.id, 0) + 2
+            continue
+        if isinstance(node, _NESTED_SCOPES):
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name == "*":
+                    star = True
+                    continue
+                name = alias.asname or alias.name.split(".", 1)[0]
+                counts[name] = counts.get(name, 0) + 1
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            counts[node.targets[0].id] = counts.get(node.targets[0].id, 0) + 1
+            stack.append(node.value)
+            continue
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            counts[node.target.id] = counts.get(node.target.id, 0) + 1
+            if node.value is not None:
+                stack.append(node.value)
+            continue
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            counts[node.id] = counts.get(node.id, 0) + 2  # any other binding: never a constant
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            counts[node.name] = counts.get(node.name, 0) + 2
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            counts[node.name] = counts.get(node.name, 0) + 2
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            counts[node.rest] = counts.get(node.rest, 0) + 2
+        stack.extend(ast.iter_child_nodes(node))
+    if star:
+        return frozenset(counts)
+    return frozenset(name for name, n in counts.items() if n > 1)
+
+
+def _shadow_hit(expr: ast.expr, local: Mapping[str, ast.expr], shadow: Set[str], depth: int = 0) -> bool:
+    """Whether an expression reads a name that may hold another value: one in `shadow` that is not a bound-once
+    local, also through the values of the bound-once locals it reads."""
+    for node in ast.walk(expr):
+        if not isinstance(node, ast.Name):
+            continue
+        if node.id in local:
+            rest = {k: v for k, v in local.items() if k != node.id}
+            if depth < 8 and _shadow_hit(local[node.id], rest, shadow, depth + 1):
+                return True
+        elif node.id in shadow:
+            return True
+    return False
+
+
+def _mentions(expr: ast.expr, names: Set[str]) -> bool:
+    """Whether an expression reads any of `names`."""
+    return bool(names) and any(isinstance(n, ast.Name) and n.id in names for n in ast.walk(expr))
+
+
+def _single_bound_locals(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> tuple[dict[str, ast.expr], frozenset[str]]:
+    """A function's locals bound exactly once, by a plain `name = value` (or `name: T = value`) in its own scope, and
+    every name bound anywhere in it.
+
+    Every binding of a name anywhere in the function counts, nested scopes included (a parameter, an assignment,
+    a loop, comprehension, `with`/`except` or walrus target, `del`, an import, a nested def or class, a match
+    capture), and a `global`/`nonlocal` name never qualifies. So a name that could carry any other value, or that a
+    nested scope shadows, is left out: its reads stay unresolved, as before (2026-12-22)."""
+    counts: dict[str, int] = {}
+
+    def bind(name: str | None, n: int = 1) -> None:
+        if name:
+            counts[name] = counts.get(name, 0) + n
+
+    for node in ast.walk(fn_node):
+        if isinstance(node, ast.arg):
+            bind(node.arg)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bind(node.id)
+        elif isinstance(node, ast.ExceptHandler):
+            bind(node.name)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node is not fn_node:
+            bind(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bind(alias.asname or alias.name.split(".", 1)[0])
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            for name in node.names:
+                bind(name, 2)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)):
+            bind(node.name)
+        elif isinstance(node, ast.MatchMapping):
+            bind(node.rest)
+    values: dict[str, ast.expr] = {}
+    stack: list[ast.AST] = list(fn_node.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, _NESTED_SCOPES):
+            continue
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            if counts.get(node.targets[0].id) == 1:
+                values[node.targets[0].id] = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            if counts.get(node.target.id) == 1:
+                values[node.target.id] = node.value
+        stack.extend(ast.iter_child_nodes(node))
+    return values, frozenset(counts)
+
+
 class _RepoIndex:
     """Declaration index, class hierarchy, Settings, and FastAPI routers for one commit.
 
@@ -1049,6 +1184,7 @@ class _RepoIndex:
         self.py_blobs = py_blobs
         self._session = session
         self._site_cache: dict[tuple[str, int, int], list[tuple[str, str]]] = {}
+        self._module_rebound_cache: dict[str, frozenset[str]] = {}
         self.raw_targets_by_file: dict[str, dict[tuple[int, int], list[tuple[str, int, int]]]] = {}
         # Sites whose Pyright target is a project line that no symbol covers: file -> [(line, col, target file)].
         self._unmapped_by_file: dict[str, list[tuple[int, int, str]]] = {}
@@ -1195,8 +1331,28 @@ class _RepoIndex:
             return f"{head}.{expr.attr}" if head is not None else None
         return None
 
-    def url_template(self, mod: ModuleInfo, expr: ast.expr) -> str | None:
-        """A URL/base template: literal text, with unreadable path fields as `*`; None when the head is unknown."""
+    def url_template(
+        self,
+        mod: ModuleInfo,
+        expr: ast.expr,
+        local: Mapping[str, ast.expr] | None = None,
+        shadow: Set[str] = frozenset(),
+    ) -> str | None:
+        """A URL/base template: literal text, with unreadable path fields as `*`; None when the head is unknown.
+
+        `local`: the enclosing function's locals bound exactly once (`_single_bound_locals`); such a name stands for
+        its value (2026-12-22: `url = f"{settings.API_V1_STR}/users/"` then `client.post(url)`). `shadow`: every name
+        the function or an enclosing one binds; any other such name is unknown, never the module constant of that
+        name (2026-12-22 review: a parameter `API` is not the module's `API`)."""
+        local = local or {}
+        if isinstance(expr, ast.Name) and expr.id in local:
+            rest = {k: v for k, v in local.items() if k != expr.id}
+            text = self.url_template(mod, local[expr.id], rest, shadow)
+            # Through a bound local, an unreadable head stays unknown (a scoped uncertainty), never a `**` read
+            # (2026-12-22 review: main gave an uncertainty for these).
+            return None if text is not None and text.startswith("**") else text
+        if isinstance(expr, (ast.Name, ast.Attribute)) and _mentions(expr, shadow):
+            return None
         if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
             return expr.value
         if isinstance(expr, ast.JoinedStr):
@@ -1205,7 +1361,22 @@ class _RepoIndex:
                 if isinstance(val, ast.Constant) and isinstance(val.value, str):
                     parts.append(val.value)
                 elif isinstance(val, ast.FormattedValue):
-                    ok, text = self.eval_static_str(mod, val.value)
+                    bound = (
+                        self.url_template(mod, val.value, local, shadow)
+                        if isinstance(val.value, ast.Name)
+                        and val.value.id in local
+                        and val.conversion == -1
+                        and val.format_spec is None
+                        else None
+                    )
+                    if bound is not None:
+                        ok, text = True, bound
+                    elif _mentions(val.value, shadow):
+                        if idx == 0:
+                            return None  # an unknown head is a scoped uncertainty, never a `**` read
+                        ok, text = False, ""
+                    else:
+                        ok, text = self.eval_static_str(mod, val.value)
                     if ok:
                         parts.append(text)
                     elif idx == 0:
@@ -1217,8 +1388,8 @@ class _RepoIndex:
                     return None
             return "".join(parts)
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-            left = self.url_template(mod, expr.left)
-            right = self.url_template(mod, expr.right)
+            left = self.url_template(mod, expr.left, local, shadow)
+            right = self.url_template(mod, expr.right, local, shadow)
             if left is None or right is None:
                 return None
             return left + right
@@ -1227,8 +1398,23 @@ class _RepoIndex:
             return text if ok else None
         return None
 
-    def http_client_ctor(self, mod: ModuleInfo, call: ast.Call) -> HttpClientType | None:
-        """`httpx.Client(base_url=...)`, `requests.Session()`, or `TestClient(app)` as a typed client value."""
+    def module_rebound(self, mod: ModuleInfo) -> frozenset[str]:
+        """`_module_rebound_names` for a module, cached."""
+        cache = self._module_rebound_cache
+        if mod.rel_path not in cache:
+            cache[mod.rel_path] = _module_rebound_names(mod.tree)
+        return cache[mod.rel_path]
+
+    def http_client_ctor(
+        self,
+        mod: ModuleInfo,
+        call: ast.Call,
+        local: Mapping[str, ast.expr] | None = None,
+        shadow: Set[str] = frozenset(),
+    ) -> HttpClientType | None:
+        """`httpx.Client(base_url=...)`, `requests.Session()`, or `TestClient(app)` as a typed client value.
+
+        `local`/`shadow`: the enclosing function's bindings, as in `url_template`."""
         dotted = self.external_dotted(mod, call.func)
         if dotted is None:
             return None
@@ -1239,7 +1425,10 @@ class _RepoIndex:
         base_expr = next((kw.value for kw in call.keywords if kw.arg == "base_url"), None)
         if base_expr is None:
             return HttpClientType(base=None, base_unresolved=False)
-        base = self.url_template(mod, base_expr)
+        shadow = shadow | self.module_rebound(mod)
+        base = self.url_template(mod, base_expr, local, shadow)
+        if (base is None or "*" in base) and _shadow_hit(base_expr, local or {}, shadow):
+            return HttpClientType(base=None, base_unresolved=True, base_shadowed=True)
         if base is None or "*" in base:
             return HttpClientType(base=None, base_unresolved=True)
         return HttpClientType(base=base, base_unresolved=False)
@@ -2734,6 +2923,10 @@ class _FileExtractor:
         self._current_cls_id: str | None = None
         self._unresolved_attr_seen: set[str] = set()
         self._decorator_depth = 0
+        # Locals of the function being walked that are bound exactly once (`_single_bound_locals`), and every name
+        # it or an enclosing function binds: such a name is never the module's constant of that name.
+        self._local_values: Mapping[str, ast.expr] = {}
+        self._local_names: Set[str] = index.module_rebound(mod)
 
     def extract(self) -> FileFacts:
         blob_sha = sha(self.mod.raw_bytes)
@@ -2795,6 +2988,7 @@ class _FileExtractor:
         mode: ContractMode,
         span: Span,
         has_fallback: bool,
+        handlers: tuple[str, ...] = (),
     ) -> None:
         dedup = (kind, owner_id, key_parts, mode, has_fallback, span.file, span.line, span.col)
         if dedup in self._ctr_keys:
@@ -2822,6 +3016,7 @@ class _FileExtractor:
                 mode=mode,
                 span=span,
                 has_fallback=has_fallback,
+                handlers=handlers,
             )
         )
 
@@ -2957,6 +3152,7 @@ class _FileExtractor:
                     mode="define",
                     span=rec.span,
                     has_fallback=False,
+                    handlers=(rec.fn_symbol_id,),  # the decorated function answers the route
                 )
             if rec.unresolved and rec.rel_path == self.mod.rel_path:
                 self._add_uncertainty(
@@ -3149,7 +3345,7 @@ class _FileExtractor:
             return None
 
         if isinstance(expr, ast.Call):
-            http_t = self.index.http_client_ctor(self.mod, expr)
+            http_t = self.index.http_client_ctor(self.mod, expr, self._local_values, self._local_names)
             if http_t is not None:
                 return http_t
             if isinstance(expr.func, ast.Name) and expr.func.id == "getattr" and len(expr.args) >= 2:
@@ -3385,7 +3581,10 @@ class _FileExtractor:
         fn_env.update(local_maps)
 
         prev_cls_id = self._current_cls_id
+        prev_locals, prev_names = self._local_values, self._local_names
         self._current_cls_id = owner_cls_id
+        self._local_values, bound = _single_bound_locals(fn_node)
+        self._local_names = prev_names | bound
         try:
             self._walk_stmts(
                 fn_node.body,
@@ -3396,6 +3595,7 @@ class _FileExtractor:
             )
         finally:
             self._current_cls_id = prev_cls_id
+            self._local_values, self._local_names = prev_locals, prev_names
 
     def _note_dependency_param(self, arg: ast.arg, default: ast.expr | None, source_id: str) -> None:
         """FastAPI dependency parameters the function body never names but the runtime invokes.
@@ -4704,7 +4904,7 @@ class _FileExtractor:
                 span=span,
             )
 
-        url_text = self.index.url_template(self.mod, url_expr)
+        url_text = self.index.url_template(self.mod, url_expr, self._local_values, self._local_names)
         if url_text is None:
             scoped_unknown()
             return
@@ -4716,6 +4916,9 @@ class _FileExtractor:
             return
         if url_kind == "relative":
             base_path = ""
+            if base_t is not None and base_t.base_shadowed:
+                scoped_unknown()
+                return
             if base_t is not None and base_t.base_unresolved:
                 # The client's base is unreadable: it may hold any number of segments.
                 base_path = "**"

@@ -52,6 +52,10 @@ type contract struct {
 	Mode        string   `json:"mode"`
 	Span        span     `json:"span"`
 	HasFallback bool     `json:"has_fallback"`
+	// A route define's handlers: the symbols whose code answers it, in registration order.
+	Handlers []string `json:"handlers,omitempty"`
+	// A route define's own code: its handler arguments (inline literals included), hashed like a body.
+	BodyHash string `json:"body_hash,omitempty"`
 }
 
 type uncertainty struct {
@@ -122,6 +126,8 @@ type analyzer struct {
 	callFuns map[*ast.File]map[*ast.Ident]bool
 	// per-file results computed by run().
 	outs map[string]*fileOut
+	// request URLs through values bound once and helper parameters (bindings.go).
+	binds *bindIndex
 }
 
 type paramSlot struct {
@@ -161,6 +167,7 @@ func newAnalyzer(root string, fset *token.FileSet) *analyzer {
 		remoteContracts: map[string][]contract{},
 		outs:            map[string]*fileOut{},
 		callFuns:        map[*ast.File]map[*ast.Ident]bool{},
+		binds:           newBindIndex(),
 	}
 }
 

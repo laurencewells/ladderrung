@@ -306,6 +306,11 @@ def _route_parts_match(a: Sequence[str], b: Sequence[str]) -> bool:
     return match(0, 0)
 
 
+def route_serves(define: Contract, read: Contract) -> bool:
+    """Whether a route define answers a route read: compatible owners, and keys that match segment by segment."""
+    return _owners_compatible(define.owner_id, read.owner_id) and _route_parts_match(define.key_parts, read.key_parts)
+
+
 def _contracts_collide(c_removed: Contract, c_consumer: Contract) -> bool:
     if c_removed.mode != "define" or c_removed.kind != c_consumer.kind:
         return False
@@ -334,11 +339,7 @@ def _contracts_collide(c_removed: Contract, c_consumer: Contract) -> bool:
     if c_removed.kind == "route":
         # Route keys are (METHOD, *segments): `*` is one segment (path parameter or dynamic field), `**` is
         # zero or more segments (`{p:path}`, or an unresolved prefix on a client read).
-        return (
-            c_consumer.mode == "read"
-            and _owners_compatible(c_removed.owner_id, c_consumer.owner_id)
-            and _route_parts_match(c_removed.key_parts, c_consumer.key_parts)
-        )
+        return c_consumer.mode == "read" and route_serves(c_removed, c_consumer)
 
     # Non-query contracts: wire_field, env, db_column
     return (
@@ -372,7 +373,7 @@ _ALL_CONTRACT_KINDS = frozenset({"query_key", "route", "env", "wire_field", "db_
 # define of that kind that vanished from such a file may still be there. Keyed on the facts file the define vanished
 # from (`Delta.contracts_removed_in`): a route copied along a mount chain loses its copy in the mounting file, where the
 # mount uncertainty is. Not here: TS/Go `unresolved_syntax` (one unresolved call; the file's defines still read) and
-# `unresolved_alias` (its wildcard define may still serve the old key: open for Larry, so it holds as before).
+# `unresolved_alias` (its wildcard define may still serve the old key: still an open question, so it holds as before).
 _DEFINE_OPACITY: dict[str, frozenset[str]] = {
     "unresolved_route_path": frozenset({"route"}),
     "unresolved_mount_path": frozenset({"route"}),
@@ -440,10 +441,13 @@ def counted_references(d: Delta) -> tuple[Reference, ...]:
     return d.refs_added + unchanged_references_in_changed_code(d)
 
 
+UNCHANGED_REFERENCE = "unchanged reference in code "  # starts the detail of a meeting on one
+
+
 def _by_target(refs: Sequence[Reference]) -> dict[str, list[Reference]]:
     out: dict[str, list[Reference]] = {}
     for ref in refs:
-        if ref.target_id is not None and ref.confidence in ("exact", "candidate_set"):
+        if ref.target_id is not None and not ref.value_only and ref.confidence in ("exact", "candidate_set"):
             out.setdefault(ref.target_id, []).append(ref)
     return out
 
@@ -482,7 +486,7 @@ def _compare_one_direction(
         if unchanged:
             pair = _record_interaction(
                 acc, a_ref, b_ref, "uncertain", target,
-                f"unchanged reference in code {b_ref} edited meets {kind}: {detail(unchanged)}", a_spans,
+                f"{UNCHANGED_REFERENCE}{b_ref} edited meets {kind}: {detail(unchanged)}", a_spans,
                 [r.span for r in unchanged],
             )
             return pair, False

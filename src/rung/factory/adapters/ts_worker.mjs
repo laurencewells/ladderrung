@@ -3,6 +3,8 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import readline from "node:readline";
 
+import { createValueReader } from "./ts_values.mjs";
+
 const require = createRequire(import.meta.url);
 
 let ts = null;
@@ -374,8 +376,17 @@ function hasValidDecl(sym) {
   return Boolean((sym.declarations && sym.declarations.length > 0) || sym.valueDeclaration);
 }
 
+// Source file -> its path in the repository, or null. Emptied for each request, when files may have come or gone.
+let relPaths = new WeakMap();
+
 function getRelPathForSourceFile(sf) {
   if (!sf) return null;
+  let rel = relPaths.get(sf);
+  if (rel === undefined) relPaths.set(sf, (rel = findRelPath(sf)));
+  return rel;
+}
+
+function findRelPath(sf) {
   const entry = virtualFiles.get(canonKey(sf.fileName));
   if (!entry) return null;
   if (sf.isDeclarationFile || isDeclarationPath(entry.relPath) || isNodeModulesPath(entry.absPath)) {
@@ -1822,7 +1833,7 @@ function axiosClientOf(recv, checker) {
   return { base: classifyUrlParts(urlParts(baseInit, checker), checker), unwrapsData };
 }
 
-function pushRouteContract(contracts, relPath, span, mode, keyParts) {
+function pushRouteContract(contracts, relPath, span, mode, keyParts, handlers = [], bodyHash = "") {
   const digest = sha256Text(
     `${relPath}|${span.line}:${span.col}|route|${mode}|${HTTP_OWNER}|${keyParts.join("\u0000")}`,
   );
@@ -1834,7 +1845,46 @@ function pushRouteContract(contracts, relPath, span, mode, keyParts) {
     mode,
     span,
     has_fallback: false,
+    handlers,
+    body_hash: bodyHash,
   });
+}
+
+let routePrinter = null;
+
+// A registration's own code: its handler arguments (inline handlers included), printed without comments and hashed
+// like a symbol body (`Contract.body_hash`).
+function registrationHash(exprs, sf) {
+  if (!routePrinter) routePrinter = makePrinter();
+  return sha256Text(exprs.filter(Boolean).map((e) => canonicalNodeText(e, sf, routePrinter)).join("\u0000"));
+}
+
+// The declared symbol whose code a node is (the node itself, or the declaration holding it), as references name
+// their source (`getEnclosingSourceId`); null for code at module level, which no symbol holds.
+function enclosingDeclIdOf(node) {
+  let cur = node;
+  while (cur && !ts.isSourceFile(cur)) {
+    if ((ts.isArrowFunction(cur) || ts.isFunctionExpression(cur)) && cur.parent && ts.isVariableDeclaration(cur.parent)) {
+      const info = declToSymbolId(cur.parent);
+      if (info) return info.id;
+    }
+    const info = declToSymbolId(cur);
+    if (info) return info.id;
+    cur = cur.parent;
+  }
+  return null;
+}
+
+// The symbols whose code answers a route: each registered handler (and middleware) that resolves to a function in the
+// repository, in registration order, without repeats (`Contract.handlers`).
+function handlerIdsOf(exprs, checker) {
+  const out = [];
+  for (const expr of exprs) {
+    const fn = expr ? resolveExpressHandlerFn(expr, checker) : null;
+    const id = fn ? enclosingDeclIdOf(fn) : null;
+    if (id && !out.includes(id)) out.push(id);
+  }
+  return out;
 }
 
 // --- HTTP JSON wire_field contracts (scoped by route owner `http:app:<METHOD>/<segments>`) ---------------
@@ -2558,6 +2608,8 @@ function extractRouteFacts(callNode, ctx) {
       makeSpan(callNode, ctx.sf, ctx.relPath),
       "define",
       rk,
+      handlerIdsOf([args[1]], ctx.checker),
+      registrationHash(args.slice(1), ctx.sf),
     );
     if (args[1]) {
       extractMswWireDefines(args[1], wireOwnerForRoute(rk), ctx);
@@ -2812,7 +2864,8 @@ function buildExpressIndex(program, checker) {
               } else {
                 const method = name === "all" ? "*" : name.toUpperCase();
                 const handlers = viaRoute ? Array.from(node.arguments) : Array.from(node.arguments).slice(1);
-                for (const path of paths) routes.push({ router: router.key, method, path, file: rel, span, handlers });
+                const bodyHash = registrationHash(handlers, sf);
+                for (const path of paths) routes.push({ router: router.key, method, path, file: rel, span, handlers, bodyHash });
               }
             }
           }
@@ -2855,9 +2908,10 @@ function buildExpressIndex(program, checker) {
   };
   for (const r of routes) {
     const tail = expressRouteTail(r.path);
+    const handlers = handlerIdsOf(r.handlers ?? [], checker);
     for (const pp of prefixesOf(r.router, new Set())) {
       const keyParts = routeKeyParts(r.method, joinUrlPaths(pp.prefix, tail));
-      for (const file of new Set([r.file, ...pp.contrib])) add(file, { keyParts, span: r.span });
+      for (const file of new Set([r.file, ...pp.contrib])) add(file, { keyParts, span: r.span, handlers, bodyHash: r.bodyHash });
       if (pp.prefix !== "**") {
         const wireOwner = wireOwnerForRoute(keyParts);
         for (const hExpr of r.handlers ?? []) {
@@ -2883,7 +2937,7 @@ function expressFactsFor(relPath, contracts, uncertainties) {
     const k = `${entry.keyParts.join("\u0000")}|${entry.span.file}:${entry.span.line}:${entry.span.col}`;
     if (seen.has(k)) continue;
     seen.add(k);
-    pushRouteContract(contracts, relPath, entry.span, "define", entry.keyParts);
+    pushRouteContract(contracts, relPath, entry.span, "define", entry.keyParts, entry.handlers, entry.bodyHash);
   }
   const seenWire = new Set();
   for (const entry of expressIndex.wireByFile?.get(relPath) ?? []) {
@@ -2906,7 +2960,84 @@ function expressFactsFor(relPath, contracts, uncertainties) {
   }
 }
 
+// A declaration with nothing to read: a type, or a function no code in the repository implements.
+function isTypeOnlyDecl(d) {
+  if (ts.isFunctionDeclaration(d) || ts.isMethodDeclaration(d)) {
+    return !(d.symbol?.declarations ?? [d]).some((other) => other.body);
+  }
+  return (
+    ts.isInterfaceDeclaration(d) || ts.isTypeAliasDeclaration(d) || ts.isPropertySignature(d) || ts.isMethodSignature(d)
+  );
+}
+
+function valueReaderFor(sf, relPath, checker, printer) {
+  const program = service.getProgram();
+  return createValueReader(ts, {
+    sf, relPath, checker, printer, canonicalNodeText, sha256Text, paramKeyOf, symbolToId, declToSymbolId, resolveSymbol,
+    resolveTargetInfoFromCall, getCalleeCallableDecl, getRelPathForSourceFile, unwrapTypeAndParens,
+    isTypeOnly: isTypeOnlyDecl,
+    isDefaultLibrary: (file) => program.isSourceFileDefaultLibrary(file),
+  });
+}
+
+// Value facts of every module-level function, constant, class member, object member and enum member of a file.
+function extractValues(sf, reader) {
+  const out = [];
+  const isFn = (n) => ts.isArrowFunction(n) || ts.isFunctionExpression(n);
+  const add = (decl, node) => {
+    const info = declToSymbolId(decl);
+    if (info) out.push(...reader.factsForSymbol(info.id, node));
+  };
+  const addObjectMembers = (lit) => {
+    for (const prop of lit.properties) {
+      if (!declToSymbolId(prop)) continue;
+      if (ts.isMethodDeclaration(prop) || ts.isGetAccessorDeclaration(prop)) add(prop, prop);
+      else if (ts.isShorthandPropertyAssignment(prop)) add(prop, prop.name);
+      else if (ts.isPropertyAssignment(prop)) {
+        const init = unwrapTypeAndParens(prop.initializer);
+        add(prop, init);
+        if (ts.isObjectLiteralExpression(init)) addObjectMembers(init);
+      }
+    }
+  };
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.body) add(stmt, stmt);
+    else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        const info = declToSymbolId(decl);
+        if (!info) continue;
+        if (!decl.initializer) {
+          out.push(...reader.factsForVariable(info.id, decl));
+          continue;
+        }
+        const init = unwrapTypeAndParens(decl.initializer);
+        if (isFn(init)) add(decl, init);
+        else {
+          const line = getStartLineCol(decl, sf)[0];
+          out.push(...reader.factsForVariable(info.id, decl).map((fact) => ({ ...fact, line })));
+        }
+        if (ts.isObjectLiteralExpression(init)) addObjectMembers(init);
+      }
+    } else if (ts.isClassDeclaration(stmt)) {
+      const cls = declToSymbolId(stmt);
+      if (cls) out.push(...reader.factsForClass(cls.id, stmt));
+      for (const member of stmt.members) {
+        if ((ts.isMethodDeclaration(member) || ts.isGetAccessorDeclaration(member) ||
+          ts.isConstructorDeclaration(member)) && member.body) add(member, member);
+        else if (ts.isPropertyDeclaration(member) && member.initializer) add(member, unwrapTypeAndParens(member.initializer));
+      }
+    } else if (ts.isEnumDeclaration(stmt)) {
+      for (const member of stmt.members) {
+        const info = declToSymbolId(member);
+        if (info) out.push(reader.enumFact(info.id, member));
+      }
+    }
+  }
+  return out;
+}
+
 function extractFileFacts(sf, relPath, checker, printer) {
+  const reader = valueReaderFor(sf, relPath, checker, printer);
   const exportsByDecl = collectExportsMap(sf, checker);
   const symbols = extractSymbols(sf, relPath, checker, printer, exportsByDecl);
   const references = [];
@@ -3021,6 +3152,7 @@ function extractFileFacts(sf, relPath, checker, printer) {
               confidence: "exact",
               scope: targetInfo.relPath,
               detail: truncateDetail(node.getText(sf)),
+              args: reader.argsOf(node, callableDecl?.parameters),
             });
           }
         }
@@ -3096,6 +3228,8 @@ function extractFileFacts(sf, relPath, checker, printer) {
               confidence: "exact",
               scope: targetInfo.relPath,
               detail: truncateDetail(node.getText(sf)),
+              args: reader.argsOf(node, callableDecl?.parameters),
+              uses: reader.usesOf(node),
             });
           } else {
             const unnamed = inRepoUnnamedCallee(sym, sig);
@@ -3195,6 +3329,7 @@ function extractFileFacts(sf, relPath, checker, printer) {
               confidence: "exact",
               scope: ctorInfo.relPath,
               detail: truncateDetail(node.getText(sf)),
+              args: reader.argsOf(node, sig.declaration.parameters),
             });
           }
         }
@@ -3244,6 +3379,8 @@ function extractFileFacts(sf, relPath, checker, printer) {
               confidence: "exact",
               scope: targetInfo.relPath,
               detail: truncateDetail(node.getText(sf)),
+              uses: reader.usesOf(node),
+              ...(reader.isRendered(node) ? { rendered: true } : {}),
             });
           }
         }
@@ -3287,6 +3424,7 @@ function extractFileFacts(sf, relPath, checker, printer) {
               confidence: "exact",
               scope: targetInfo.relPath,
               detail: truncateDetail(node.getText(sf)),
+              uses: reader.usesOf(node),
             });
           }
           ts.forEachChild(node, visit);
@@ -3416,6 +3554,25 @@ function extractFileFacts(sf, relPath, checker, printer) {
       }
     }
 
+    if (ts.isIdentifier(node)) {
+      const constant = reader.constantRead(node);
+      if (constant) {
+        references.push({
+          source_id: getEnclosingSourceId(node),
+          target_id: constant.id,
+          kind: "read",
+          span: makeSpan(node, sf, relPath),
+          explicit_args: [],
+          defaulted_args: [],
+          confidence: "exact",
+          scope: constant.relPath,
+          detail: truncateDetail(node.parent.getText(sf)),
+          uses: reader.usesOf(node),
+          value_only: true,
+        });
+      }
+    }
+
     ts.forEachChild(node, visit);
   };
 
@@ -3428,6 +3585,8 @@ function extractFileFacts(sf, relPath, checker, printer) {
     references,
     contracts,
     uncertainties,
+    values: extractValues(sf, reader),
+    value_files: [...reader.files],
     resolved_sites: resolvedSites,
   };
 }
@@ -3538,6 +3697,7 @@ rl.on("line", (line) => {
 
   const reqId = req.id ?? null;
   try {
+    relPaths = new WeakMap();
     if (req.cmd === "init") {
       sendResponse(initWorker(req));
     } else if (req.cmd === "extract") {

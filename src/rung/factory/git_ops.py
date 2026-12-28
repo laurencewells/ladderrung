@@ -363,17 +363,23 @@ def read_blobs(root: Path, sha: str, paths: Sequence[str] | None = None) -> dict
     return {posix_path: blobs_by_sha[blob_sha] for posix_path, blob_sha in selected}
 
 
+_CONFLICT_FILES_SHOWN = 10
+
+
 def _extract_conflict_summary(stdout_bytes: bytes, stderr_bytes: bytes) -> str:
-    lines = stdout_bytes.decode("utf-8", errors="replace").splitlines()
-    if lines and _HEX_OID_RE.match(lines[0].strip()):
-        lines = lines[1:]
-    while lines and not lines[0].strip():
-        lines.pop(0)
-    summary = "\n".join(lines).strip()
-    if summary:
-        return summary
+    """The conflicting paths, comma-separated (`merge-tree -z --name-only --no-messages` prints the tree oid, then each
+    conflicted path once, every record NUL-terminated and unquoted). Plain words for a repair ticket, not git's stage
+    listing (2026-12-21)."""
+    records = stdout_bytes.decode("utf-8", errors="replace").split("\0")
+    if records and _HEX_OID_RE.match(records[0].strip()):
+        records = records[1:]
+    paths = sorted({r for r in records if r})
+    if paths:
+        shown = ", ".join(paths[:_CONFLICT_FILES_SHOWN])
+        more = len(paths) - _CONFLICT_FILES_SHOWN
+        return shown + (f" and {more} more" if more > 0 else "")
     err_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-    return err_text or "merge conflict"
+    return err_text or "a file git did not name"
 
 
 def speculative_merge(
@@ -397,7 +403,8 @@ def speculative_merge(
     for b_sha in branch_shas:
         merge_proc = _run_git(
             root,
-            ["-c", "core.quotePath=false", "merge-tree", "--write-tree", current, b_sha],
+            ["-c", "core.quotePath=false", "merge-tree", "--write-tree", "-z", "--name-only", "--no-messages",
+             current, b_sha],
         )
         if merge_proc.returncode == 1:
             return None, _extract_conflict_summary(merge_proc.stdout, merge_proc.stderr)
@@ -406,10 +413,9 @@ def speculative_merge(
                 f"git merge-tree failed for {current} + {b_sha} (exit {merge_proc.returncode}): "
                 f"{_decode_err(merge_proc)}"
             )
-        lines = merge_proc.stdout.decode("utf-8", errors="replace").splitlines()
-        if not lines:
+        tree_sha = merge_proc.stdout.decode("utf-8", errors="replace").split("\0")[0].strip()  # -z: "<oid>\0"
+        if not tree_sha:
             raise GitOpError(f"git merge-tree produced empty output for {current} + {b_sha}")
-        tree_sha = lines[0].strip()
 
         commit_proc = _run_git(
             root,

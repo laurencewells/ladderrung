@@ -73,10 +73,11 @@ _USE_W = {"src/w.ts": "import { w } from './lib';\n\nexport const two = w(3);\n"
 
 
 def _gate(repo_root: Path, tmp: Path, main: str, cid: str, ref: str, attempt: int = 1,
-          peers: tuple[GatePeer, ...] = (), pair_holds: str = "block"):  # noqa: ANN202
+          peers: tuple[GatePeer, ...] = (), pair_holds: str = "block",
+          value_changes: str = "ask"):  # noqa: ANN202
     return run_gate(repo_root, GateRequest(main_ref=main, candidate_id=cid, candidate_ref=ref, attempt=attempt,
                                            peers=peers), state_dir=tmp / "gate-state",
-                    pair_holds=pair_holds)  # type: ignore[arg-type]
+                    pair_holds=pair_holds, value_changes=value_changes)  # type: ignore[arg-type]
 
 
 def test_pr_numbers_follow_first_gates_and_retries_keep_them(repo: tuple[Path, str], tmp_path: Path) -> None:
@@ -96,6 +97,8 @@ def test_a_stale_collision_is_held_with_the_ticket_in_plain_words(repo: tuple[Pa
     ans = _gate(root, tmp_path, main, "b", b)
     assert ans.decision == "block"
     assert ans.reason is not None and "scale" in ans.reason and f"Rebase target: {main}" in ans.reason
+    assert ("compared your branch with what main gained since your branch started. Git merges them cleanly, but they "
+            "disagree:") in ans.reason
 
 
 def test_meeting_an_earlier_unlanded_task_holds_the_newer_head(repo: tuple[Path, str], tmp_path: Path) -> None:
@@ -107,6 +110,9 @@ def test_meeting_an_earlier_unlanded_task_holds_the_newer_head(repo: tuple[Path,
     held = _gate(root, tmp_path, base, "b", b, peers=(GatePeer("a", a, "submitted"),))
     assert (held.decision, held.pr) == ("block", 2)
     assert held.reason is not None and "the earlier task with PR 1" in held.reason and "cand/p" not in held.reason
+    # the hold is against earlier work, not main: the intro says so
+    assert "compared your branch with earlier work that lands before it. Git merges them cleanly" in held.reason
+    assert "what main gained" not in held.reason
 
 
 def test_an_older_candidate_head_waits_for_the_earlier_task_until_it_settles(
@@ -128,7 +134,7 @@ def test_an_indirect_meeting_with_main_is_allowed_with_its_path(repo: tuple[Path
     main = _branch(root, "landed", base, {"src/lib.ts": _LIB.replace("return n * 2;\n}\n\nexport function y",
                                                                       "return n * 3;\n}\n\nexport function y")})
     b = _branch(root, "b", base, {"src/show.ts": "import { z } from './lib';\n\nexport const s = () => z(1);\n"})
-    ans = _gate(root, tmp_path, main, "b", b)
+    ans = _gate(root, tmp_path, main, "b", b, value_changes="off")
     assert ans.decision == "allow" and ans.status == "incomplete"
     assert ans.note is not None and "ts:src/lib.ts#z -> ts:src/lib.ts#y -> ts:src/lib.ts#x" in ans.note
 
@@ -266,7 +272,7 @@ def test_a_text_conflict_with_an_earlier_task_waits_then_blocks_against_main(
     # a lands; b is gated again and now conflicts with main: a block its retry can fix by rebasing on a.
     held = _gate(root, tmp_path, a, "b", b, peers=(GatePeer("a", a, "integrated"),), pair_holds=pair_holds)
     assert (held.decision, held.held_by) == ("block", ("main",))
-    assert held.reason is not None and "text_conflict" in held.reason and f"Rebase target: {a}" in held.reason
+    assert held.reason is not None and "text conflict" in held.reason and f"Rebase target: {a}" in held.reason
 
 
 def test_a_text_conflict_wait_lasts_while_the_earlier_task_is_in_flight_and_ends_when_it_settles(
@@ -301,7 +307,21 @@ def test_a_text_conflict_with_main_is_still_a_block(repo: tuple[Path, str], tmp_
     b = _branch(root, "b", base, _W_MINUS_3)
     ans = _gate(root, tmp_path, main, "b", b)
     assert (ans.decision, ans.held_by) == ("block", ("main",))
-    assert ans.reason is not None and "text_conflict" in ans.reason
+    assert ans.reason is not None and "text conflict" in ans.reason
+
+
+def test_a_text_conflict_hold_says_git_cannot_merge_and_names_the_files(repo: tuple[Path, str], tmp_path: Path) -> None:
+    # Plain words (principle 6, 2026-12-21 Rust trial): not "Git merges them cleanly", no raw merge-tree stage lines,
+    # and the conflict is with main, never "the earlier task with PR <n>" for the task's own snapshot branch.
+    root, base = repo
+    main = _branch(root, "landed", base, _W_MINUS_2)
+    b = _branch(root, "b", base, _W_MINUS_3)
+    ans = _gate(root, tmp_path, main, "b", b)
+    assert ans.decision == "block" and ans.reason is not None
+    assert "Git can't merge your branch with what main gained since your branch started" in ans.reason
+    assert "- text conflict with main (work merged since your branch started) in src/lib.ts." in ans.reason
+    for wrong in ("Git merges them cleanly", "100644", "the earlier task with PR", "(no location)"):
+        assert wrong not in ans.reason, wrong
 
 
 def test_a_text_conflict_with_other_proof_against_an_earlier_task_still_blocks(
@@ -315,7 +335,13 @@ def test_a_text_conflict_with_other_proof_against_an_earlier_task_still_blocks(
     assert _gate(root, tmp_path, base, "a", a).decision == "allow"
     held = _gate(root, tmp_path, base, "b", b, peers=(GatePeer("a", a, "submitted"),))
     assert (held.decision, held.held_by) == ("block", ("PR 1",))
-    assert held.reason is not None and "interface collision" in held.reason and "text_conflict" in held.reason
+    assert held.reason is not None and "interface collision" in held.reason
+    assert "- text conflict with the earlier task with PR 1 in src/lib.ts." in held.reason
+    assert ("compared your branch with earlier work that lands before it, and git can't merge them cleanly either:"
+            in held.reason)
+    assert "what main gained" not in held.reason
+    for wrong in ("Git merges them cleanly", "100644", "(no location)"):
+        assert wrong not in held.reason, wrong
 
 
 _REBODY_SCALE = {"src/lib.ts": _LIB.replace("scale(n: number): number {\n  return n * 2;",
@@ -330,7 +356,7 @@ def test_a_changed_body_met_by_a_direct_call_is_allowed_with_a_note_never_held(
     root, base = repo
     main = _branch(root, "landed", base, _REBODY_SCALE)
     b = _branch(root, "b", base, _USE_SCALE)
-    ans = _gate(root, tmp_path, main, "b", b)
+    ans = _gate(root, tmp_path, main, "b", b, value_changes="off")
     assert (ans.decision, ans.status) == ("allow", "incomplete")
     assert ans.note is not None and "ts:src/lib.ts#scale (its body changed" in ans.note and "src/use.ts:3" in ans.note
 

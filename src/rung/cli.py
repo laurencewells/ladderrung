@@ -7,7 +7,7 @@ import sys
 USAGE = """usage: rung factory <subcommand> [options]
 
 rung factory plan [ROOT] [--base REF] [--refs PATTERN] [--json]     plan landing waves for open branches
-rung factory gate [ROOT] [--request FILE]                           decide one pre-merge attempt (allow, block, defer)
+rung factory gate [ROOT] [--request FILE]                           decide one merge attempt (allow, block, defer, ask)
 rung factory land [ROOT] [--base REF] [--refs PATTERN] [--verify CMD] [--dry-run]
                                                                     verify and land the planned waves onto base
 rung factory serve [ROOT] [--project NAME] [--port PORT]            start the lightweight Ladder coordination server
