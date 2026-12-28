@@ -629,6 +629,232 @@ func TestTable(t *testing.T) {
     assert facts.uncertainties == ()
 
 
+# --- Route reads through values bound once and helper parameters (2026-12-22) ---------------------
+# Test files wrap the request in a closure (`do := func(method, url string) ...`) or bind the URL to a local once.
+# The read is taken at each call where every piece is known; anything that could carry another value (a helper
+# used as a value, a reassigned local, a caller's runtime value) stays a scoped `dynamic_route_read`.
+
+_HELPER_TEST = """package main
+
+import (
+\t"net/http"
+\t"net/http/httptest"
+\t"testing"
+)
+
+func TestProfiles(t *testing.T) {
+\tdo := func(method, url string) *httptest.ResponseRecorder {
+\t\treq, _ := http.NewRequest(method, url, nil)
+\t\t_ = req
+\t\treturn httptest.NewRecorder()
+\t}
+\tget := func(path string) *httptest.ResponseRecorder { return do("GET", path) }
+\t_ = do("POST", "/api/users/login")
+\t_ = get("/api/users/bob")
+}
+"""
+
+
+def _route_facts(facts: object) -> tuple[set[tuple[str, ...]], list[str]]:
+    reads = {c.key_parts for c in facts.contracts if c.kind == "route" and c.mode == "read"}  # type: ignore[attr-defined]
+    unc = [u.kind for u in facts.uncertainties]  # type: ignore[attr-defined]
+    return reads, unc
+
+
+def test_request_through_closure_helpers_reads_each_call(tmp_path: Path) -> None:
+    files = {"main.go": _MAIN, "users/routers.go": _USERS, "main_test.go": _HELPER_TEST}
+    reads, unc = _route_facts(_extract(tmp_path, files).files["main_test.go"])
+    assert reads == {("POST", "api", "users", "login"), ("GET", "api", "users", "bob")}
+    assert unc == []
+
+
+def test_request_through_a_named_helper_in_another_file_reads_at_its_callers(tmp_path: Path) -> None:
+    helper = """package main
+
+import (
+\t"net/http"
+\t"testing"
+)
+
+func send(t *testing.T, method, path string) {
+\treq, _ := http.NewRequest(method, path, nil)
+\t_ = req
+}
+"""
+    caller = """package main
+
+import "testing"
+
+func TestShow(t *testing.T) { send(t, "GET", "/api/users/bob") }
+"""
+    graph = _extract(tmp_path, {"main.go": _MAIN, "users/routers.go": _USERS, "h_test.go": helper, "s_test.go": caller})
+    assert _route_facts(graph.files["s_test.go"]) == ({("GET", "api", "users", "bob")}, [])
+    assert _route_facts(graph.files["h_test.go"]) == (set(), [])
+
+
+def test_url_bound_once_to_a_local_is_read(tmp_path: Path) -> None:
+    test = """package main
+
+import (
+\t"net/http"
+\t"testing"
+)
+
+func TestShow(t *testing.T) {
+\tbase := "/api/users"
+\turl := base + "/bob"
+\treq, _ := http.NewRequest("GET", url, nil)
+\t_ = req
+}
+"""
+    graph = _extract(tmp_path, {"main.go": _MAIN, "users/routers.go": _USERS, "main_test.go": test})
+    assert _route_facts(graph.files["main_test.go"]) == ({("GET", "api", "users", "bob")}, [])
+
+
+@pytest.mark.parametrize(
+    "why, body",
+    [
+        (
+            "helper used as a value",
+            "\tdo := func(url string) { _, _ = http.NewRequest(\"GET\", url, nil) }\n"
+            "\trun := func(f func(string)) { f(\"/api/users/bob\") }\n"
+            "\trun(do)\n",
+        ),
+        (
+            "local reassigned",
+            "\turl := \"/api/users/bob\"\n"
+            "\turl = os.Getenv(\"U\")\n"
+            "\t_, _ = http.NewRequest(\"GET\", url, nil)\n",
+        ),
+        (
+            "local address taken",
+            "\turl := \"/api/users/bob\"\n"
+            "\tp := &url\n"
+            "\t*p = os.Getenv(\"U\")\n"
+            "\t_, _ = http.NewRequest(\"GET\", url, nil)\n",
+        ),
+        (
+            "caller passes a runtime value",
+            "\tdo := func(url string) { _, _ = http.NewRequest(\"GET\", url, nil) }\n"
+            "\tdo(os.Getenv(\"U\"))\n",
+        ),
+        (
+            "helper parameter reassigned",
+            "\tdo := func(url string) {\n"
+            "\t\turl = os.Getenv(\"U\")\n"
+            "\t\t_, _ = http.NewRequest(\"GET\", url, nil)\n"
+            "\t}\n"
+            "\tdo(\"/api/users/bob\")\n",
+        ),
+        (
+            "closure variable reassigned",
+            "\tdo := func(url string) { _, _ = http.NewRequest(\"GET\", url, nil) }\n"
+            "\tdo = func(url string) {}\n"
+            "\tdo(\"/api/users/bob\")\n",
+        ),
+        (
+            "variadic spread",
+            "\tdo := func(urls ...string) { _, _ = http.NewRequest(\"GET\", urls[0], nil) }\n"
+            "\tdo([]string{\"/api/users/bob\"}...)\n",
+        ),
+    ],
+)
+def test_a_url_that_may_carry_another_value_stays_a_scoped_uncertainty(tmp_path: Path, why: str, body: str) -> None:
+    test = (
+        'package main\n\nimport (\n\t"net/http"\n\t"os"\n\t"testing"\n)\n\n'
+        f"func TestX(t *testing.T) {{\n\t_ = os.Args\n{body}}}\n"
+    )
+    graph = _extract(tmp_path, {"main.go": _MAIN, "users/routers.go": _USERS, "main_test.go": test})
+    reads, unc = _route_facts(graph.files["main_test.go"])
+    assert "dynamic_route_read" in unc, why
+
+
+def test_an_exported_helper_stays_a_scoped_uncertainty(tmp_path: Path) -> None:
+    """Another package may call an exported helper with any URL: its request is not read at the callers here."""
+    helper = """package main
+
+import "net/http"
+
+func Send(path string) { _, _ = http.NewRequest("GET", path, nil) }
+"""
+    caller = 'package main\n\nimport "testing"\n\nfunc TestShow(t *testing.T) { Send("/api/users/bob") }\n'
+    graph = _extract(tmp_path, {"main.go": _MAIN, "users/routers.go": _USERS, "h.go": helper, "s_test.go": caller})
+    assert _route_facts(graph.files["h.go"])[1] == ["dynamic_route_read"]
+
+
+def test_a_helper_with_callers_the_loader_skips_stays_a_scoped_uncertainty(tmp_path: Path) -> None:
+    """A build-tagged file's calls are never seen: the helper's request is not dropped (2026-12-22 review)."""
+    helper = """package main
+
+import (
+\t"net/http"
+\t"testing"
+)
+
+func send(t *testing.T, url string) { _, _ = http.NewRequest("GET", url, nil) }
+"""
+    tagged = (
+        '//go:build e2e\n\npackage main\n\nimport "testing"\n\n'
+        'func TestE2E(t *testing.T) { send(t, "/api/users/bob") }\n'
+    )
+    loaded = 'package main\n\nimport "testing"\n\nfunc TestShow(t *testing.T) { send(t, "/api/users/amy") }\n'
+    base = {"main.go": _MAIN, "users/routers.go": _USERS, "h_test.go": helper}
+    only_tagged = _extract(tmp_path / "tagged", {**base, "e2e_test.go": tagged}).files["h_test.go"]
+    assert _route_facts(only_tagged)[1] == ["dynamic_route_read"]
+    both = _extract(tmp_path / "both", {**base, "e2e_test.go": tagged, "s_test.go": loaded}).files["h_test.go"]
+    assert _route_facts(both)[1] == ["dynamic_route_read"]
+
+
+def test_an_uncalled_helper_stays_a_scoped_uncertainty(tmp_path: Path) -> None:
+    helper = """package main
+
+import "net/http"
+
+func send(url string) { _, _ = http.NewRequest("GET", url, nil) }
+"""
+    graph = _extract(tmp_path, {"main.go": _MAIN, "users/routers.go": _USERS, "h.go": helper})
+    assert _route_facts(graph.files["h.go"])[1] == ["dynamic_route_read"]
+
+
+def test_a_table_reached_through_a_helper_is_not_read_from_another_table(tmp_path: Path) -> None:
+    """Review round 2: table rows come only from a request's own table; through a helper they stay scoped."""
+    test = """package main
+
+import (
+\t"net/http"
+\t"testing"
+)
+
+func send(t *testing.T, method, url string) { _, _ = http.NewRequest(method, url, nil) }
+
+func TestA(t *testing.T) {
+\ttests := []struct{ method, url string }{{"GET", "/api/users/bob"}}
+\tfor _, tc := range tests {
+\t\tsend(t, tc.method, tc.url)
+\t}
+}
+
+func TestB(t *testing.T) {
+\tother := []struct{ method, url string }{{"DELETE", "/api/users/zed"}}
+\t_ = other
+}
+"""
+    graph = _extract(tmp_path, {"main.go": _MAIN, "users/routers.go": _USERS, "main_test.go": test})
+    reads, unc = _route_facts(graph.files["main_test.go"])
+    assert ("DELETE", "api", "users", "zed") not in reads
+    assert "dynamic_route_read" in unc
+
+
+def test_route_move_meets_a_read_through_a_closure_helper_and_not_another_route(tmp_path: Path) -> None:
+    base = {"main.go": _MAIN, "users/routers.go": _USERS}
+    a = {"users/routers.go": _USERS.replace('"/login"', '"/signin"')}
+    hits = _pair(tmp_path / "hit", base, a, {"main_test.go": _HELPER_TEST})
+    assert _kinds(hits) == {("contract", "route:http:app:POST/api/users/login")}
+
+    other = _HELPER_TEST.replace('do("POST", "/api/users/login")', 'do("GET", "/api/users/amy")')
+    assert _pair(tmp_path / "clear", base, a, {"main_test.go": other}) == []
+
+
 def test_chi_echo_and_servemux_route_keys(tmp_path: Path) -> None:
     files = {
         "srv/chi.go": """package srv
@@ -1056,3 +1282,56 @@ def test_warm_incremental_go_extraction_matches_cold_extraction_exactly(tmp_path
         with GoAdapter(root) as cold:
             cold_g = cold.extract(root, sha)
         assert warm_g == cold_g, f"warm incremental graph drifted from cold graph for {sha[:12]}"
+
+
+_HANDLED = """package users
+
+import "github.com/gin-gonic/gin"
+
+type Handler struct{}
+
+func (h Handler) Edit(c *gin.Context) { c.JSON(200, gin.H{"ok": true}) }
+
+func auth(c *gin.Context) {}
+
+func Register(router *gin.RouterGroup) {
+\tvar h Handler
+\trouter.GET("/:name", Show)
+\trouter.PUT("/:name", h.Edit)
+\trouter.POST("/login", auth, Login)
+\trouter.DELETE("/:name", func(c *gin.Context) { c.Status(204) })
+}
+
+func Show(c *gin.Context)  { c.JSON(200, gin.H{"profile": c.Param("name")}) }
+func Login(c *gin.Context) { c.JSON(200, gin.H{"user": 1}) }
+"""
+
+
+def test_route_defines_name_the_handlers_that_answer_them(tmp_path: Path) -> None:
+    # HANDOFF 2026-12-23 (route behaviour): a named function or method value answers its route; middleware before it
+    # answers too; an inline function literal is code of the function registering it.
+    graph = _extract(tmp_path, {"main.go": _MAIN, "users/routers.go": _HANDLED})
+    for path in ("users/routers.go", "main.go"):
+        handlers = {
+            c.key_parts: c.handlers for c in graph.files[path].contracts if c.kind == "route" and c.mode == "define"
+        }
+        assert handlers == {
+            ("GET", "api", "users", "*"): ("go:users/routers.go#Show",),
+            ("PUT", "api", "users", "*"): ("go:users/routers.go#Handler.Edit",),
+            ("POST", "api", "users", "login"): ("go:users/routers.go#auth", "go:users/routers.go#Login"),
+            ("DELETE", "api", "users", "*"): ("go:users/routers.go#Register",),
+        }, path
+
+
+def test_route_defines_hash_their_own_registration(tmp_path: Path) -> None:
+    # One function registers several routes: editing the inline DELETE handler changes only that define's code hash.
+    def hashes(files: dict[str, str], sub: str) -> dict[tuple[str, ...], str]:
+        graph = _extract(tmp_path / sub, files)
+        return {c.key_parts: c.body_hash for c in graph.files["users/routers.go"].contracts
+                if c.kind == "route" and c.mode == "define"}
+
+    base = hashes({"main.go": _MAIN, "users/routers.go": _HANDLED}, "a")
+    edited = hashes({"main.go": _MAIN, "users/routers.go": _HANDLED.replace("c.Status(204)", "c.Status(200)")}, "b")
+    assert all(base.values())
+    changed = {k for k in base if base[k] != edited[k]}
+    assert changed == {("DELETE", "api", "users", "*")}

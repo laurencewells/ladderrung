@@ -2,9 +2,9 @@
   "schema_version": "grounding-witness/1",
   "stack": "go-gin",
   "base_sha": "2a0a1f23cdabb98ee0afbe9c2019aeb9b404acfe",
-  "oracle_sha256": "d963b2a606585fffdb75e63c43125c25cbe3649a08f9cc5b791abfdbce53cf5a",
-  "bundle_sha256": "879ebf26480e1c20ead624900100bc5d4251656a350c04f77aed70abdc3eb56c",
-  "generated_at": "2026-12-19T01:10:33Z",
+  "oracle_sha256": "1e013678b3bc88c3ad22f239c0bc8e2a9b9d8ee17ccdab1874b41ec064fcd8a2",
+  "bundle_sha256": "ce90c663167ab8dba9acfc0787d3b737258c7bf8731181740dc89fd3430ccf31",
+  "generated_at": "2026-12-23T03:57:36Z",
   "cases": [
     {
       "case_id": "default_collision",
@@ -161,6 +161,58 @@
       "merged_pass": true,
       "verified": true,
       "witness_test": "./articles::^TestArticleUpdateTitleOnlyUsesValidator$"
+    },
+    {
+      "case_id": "route_through_helper",
+      "category": "route_through_helper",
+      "left": "work/route-def",
+      "right": "work/helper-url-use",
+      "ground_truth": "breaks_merged",
+      "left_alone_pass": true,
+      "right_alone_pass": true,
+      "clean_git_merge": true,
+      "merged_pass": false,
+      "verified": true,
+      "witness_test": "./articles::^TestTagsAnswerThroughHelper$"
+    },
+    {
+      "case_id": "behaviour_over_http",
+      "category": "behaviour_over_http",
+      "left": "work/default-def",
+      "right": "work/http-page-size-use",
+      "ground_truth": "breaks_merged",
+      "left_alone_pass": true,
+      "right_alone_pass": true,
+      "clean_git_merge": true,
+      "merged_pass": false,
+      "verified": true,
+      "witness_test": "./articles::^TestArticleListShowsFifteenArticles$"
+    },
+    {
+      "case_id": "control_other_route_through_helper",
+      "category": "control_other_route_through_helper",
+      "left": "work/route-def",
+      "right": "work/helper-url-other",
+      "ground_truth": "safe_merged",
+      "left_alone_pass": true,
+      "right_alone_pass": true,
+      "clean_git_merge": true,
+      "merged_pass": true,
+      "verified": true,
+      "witness_test": "./articles::^TestArticlesAnswerThroughHelper$"
+    },
+    {
+      "case_id": "control_route_registration",
+      "category": "control_route_registration",
+      "left": "work/sibling-route-def",
+      "right": "work/register-use",
+      "ground_truth": "safe_merged",
+      "left_alone_pass": true,
+      "right_alone_pass": true,
+      "clean_git_merge": true,
+      "merged_pass": true,
+      "verified": true,
+      "witness_test": "./articles::^TestFeedNeedsALogin$"
     }
   ]
 }

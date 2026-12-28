@@ -1,4 +1,20 @@
 {
   "schema_version": "grounding-gaps/1",
-  "gaps": []
+  "gaps": [
+    {
+      "item_id": "case:changed_setting",
+      "reason": "Silent miss: a changed value of a settings field makes no meeting with the code that reads it. Python has no value graph yet.",
+      "note": "Learned case, 2026-12-23"
+    },
+    {
+      "item_id": "case:convention_clash",
+      "reason": "Silent miss: 404 against 403 for a stranger's item is a convention the two endpoints share, with no shared symbol to meet on.",
+      "note": "Learned case, 2026-12-23"
+    },
+    {
+      "item_id": "case:control_same_value",
+      "reason": "Safe pair sent to verification: the default moves into a constant with the same value, and without a value graph for Python any changed default text meets its callers.",
+      "note": "Learned case, 2026-12-23"
+    }
+  ]
 }

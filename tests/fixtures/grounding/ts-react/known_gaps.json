@@ -1,4 +1,15 @@
 {
   "schema_version": "grounding-gaps/1",
-  "gaps": []
+  "gaps": [
+    {
+      "item_id": "case:policy_by_key",
+      "reason": "Silent miss: POLICIES['comment:delete'] resolves to the policy and its value is seen to change, but the use is a read of a function, not a call, and settle() asks only about reads of plain values. The pair goes through as clear.",
+      "note": "The function is called one line later, through a local name."
+    },
+    {
+      "item_id": "case:shared_settings",
+      "reason": "Silent miss: queryConfig reaches the component only through the QueryClient a provider passes down at run time; no reference joins the two. This class is left alone by choice (2026-12-21).",
+      "note": "Learned case, 2026-12-23"
+    }
+  ]
 }

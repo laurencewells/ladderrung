@@ -707,6 +707,179 @@ describe("formatUserBadge", () => {
     )
 
 
+# Learned cases: each repeats a clash, a miss or a false alarm recorded in a factory run
+# (`learned_from` in oracle.json).
+# They come after every older branch, so the older branches keep their timestamps and commit SHAs.
+
+
+@branch(
+    "work/module-move-def",
+    "Moved module: common/utils/commonValidation.ts becomes common/validation/rules.ts, importer updated",
+)
+def _module_move_def(root: Path) -> None:
+    source = root / "src/common/utils/commonValidation.ts"
+    _write(root, "src/common/validation/rules.ts", source.read_text(encoding="utf-8"))
+    source.unlink()
+    _edit(root, "src/api/user/userModel.ts", '"@/common/utils/commonValidation"', '"@/common/validation/rules"')
+
+
+@branch(
+    "work/error-text-def",
+    "Error text: an unknown user is reported as 'No user has this ID' instead of 'User not found'",
+)
+def _error_text_def(root: Path) -> None:
+    changed = 0
+    for path in sorted((root / "src/api/user").rglob("*.ts")):
+        content = path.read_text(encoding="utf-8")
+        if '"User not found"' in content:
+            path.write_text(
+                content.replace('"User not found"', '"No user has this ID"'), encoding="utf-8", newline="\n"
+            )
+            changed += 1
+    if changed == 0:
+        raise AssertionError('no "User not found" text found')
+
+
+@branch(
+    "work/http-order-def",
+    "Behaviour over HTTP: GET /users lists the newest user first",
+)
+def _http_order_def(root: Path) -> None:
+    _edit(
+        root,
+        "src/api/user/userRepository.ts",
+        "\tasync findAllAsync(): Promise<User[]> {\n\t\treturn users;\n\t}",
+        "\tasync findAllAsync(): Promise<User[]> {\n\t\treturn [...users].sort((a, b) => b.id - a.id);\n\t}",
+    )
+    _edit(
+        root,
+        "src/api/user/__tests__/userRouter.test.ts",
+        "compareUsers(users[index] as User, user)",
+        "compareUsers([...users].reverse()[index] as User, user)",
+    )
+
+
+@branch(
+    "work/same-value-def",
+    "Control same value: ServiceResponse.success's default status moves into a named constant",
+)
+def _same_value_def(root: Path) -> None:
+    _edit(
+        root,
+        "src/common/models/serviceResponse.ts",
+        "export class ServiceResponse<T = null> {",
+        "const DEFAULT_SUCCESS_STATUS = StatusCodes.OK;\n\nexport class ServiceResponse<T = null> {",
+    )
+    _edit(
+        root,
+        "src/common/models/serviceResponse.ts",
+        "\tstatic success<T>(message: string, responseObject: T, statusCode: number = StatusCodes.OK) {",
+        "\tstatic success<T>(message: string, responseObject: T, statusCode: number = DEFAULT_SUCCESS_STATUS) {",
+    )
+
+
+@branch("work/module-move-use", "Moved module consumer: new code imports commonValidations from its old path")
+def _module_move_use(root: Path) -> None:
+    _write(
+        root,
+        "src/api/user/parseUserId.ts",
+        """import { commonValidations } from "@/common/utils/commonValidation";
+
+export function parseUserId(raw: string): number {
+\treturn commonValidations.id.parse(raw);
+}
+""",
+    )
+    _write(
+        root,
+        "src/api/user/__tests__/parseUserId.test.ts",
+        """import { parseUserId } from "@/api/user/parseUserId";
+
+describe("parseUserId", () => {
+\tit("turns a numeric string into an ID", () => {
+\t\texpect(parseUserId("7")).toBe(7);
+\t});
+});
+""",
+    )
+
+
+@branch("work/error-text-use", "Error text consumer: recognises an unknown user by the message 'User not found'")
+def _error_text_use(root: Path) -> None:
+    _write(
+        root,
+        "src/api/user/isUnknownUser.ts",
+        """import { userService } from "@/api/user/userService";
+
+export async function isUnknownUser(id: number): Promise<boolean> {
+\tconst response = await userService.findById(id);
+\treturn response.message === "User not found";
+}
+""",
+    )
+    _write(
+        root,
+        "src/api/user/__tests__/isUnknownUser.test.ts",
+        """import { isUnknownUser } from "@/api/user/isUnknownUser";
+
+describe("isUnknownUser", () => {
+\tit("is true for an ID nobody has", async () => {
+\t\texpect(await isUnknownUser(999)).toBe(true);
+\t});
+});
+""",
+    )
+
+
+@branch("work/http-order-use", "HTTP behaviour consumer: expects GET /users to list Alice, the oldest user, first")
+def _http_order_use(root: Path) -> None:
+    _write(
+        root,
+        "src/api/user/__tests__/firstUser.test.ts",
+        """import { StatusCodes } from "http-status-codes";
+import request from "supertest";
+
+import { app } from "@/server";
+
+describe("GET /users order", () => {
+\tit("lists the oldest user first", async () => {
+\t\tconst response = await request(app).get("/users");
+\t\texpect(response.statusCode).toBe(StatusCodes.OK);
+\t\texpect(response.body.responseObject[0].name).toBe("Alice");
+\t});
+});
+""",
+    )
+
+
+@branch("work/same-value-use", "Control same value consumer: relies on ServiceResponse.success answering 200")
+def _same_value_use(root: Path) -> None:
+    _write(
+        root,
+        "src/common/utils/acknowledge.ts",
+        """import { ServiceResponse } from "@/common/models/serviceResponse";
+
+export function acknowledge(what: string): ServiceResponse<null> {
+\treturn ServiceResponse.success(`${what} received`, null);
+}
+""",
+    )
+    _write(
+        root,
+        "src/common/__tests__/acknowledge.test.ts",
+        """import { acknowledge } from "@/common/utils/acknowledge";
+
+describe("acknowledge", () => {
+\tit("answers 200 with a receipt", () => {
+\t\tconst res = acknowledge("Order");
+\t\texpect(res.statusCode).toBe(200);
+\t\texpect(res.message).toBe("Order received");
+\t});
+});
+""",
+    )
+
+
 def build_branches(repo_root: Path) -> dict[str, str]:
     base = _git(repo_root, "rev-parse", "main")
     if base != EXPECTED_BASE_SHA:

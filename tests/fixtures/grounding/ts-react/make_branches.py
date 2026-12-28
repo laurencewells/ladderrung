@@ -695,6 +695,297 @@ def _unrelated(root: Path) -> None:
     )
 
 
+# Learned cases: each repeats a clash, a miss or a false alarm recorded in a factory run
+# (`learned_from` in oracle.json).
+# They come after every older branch, so the older branches keep their timestamps and commit SHAs.
+
+
+@branch(
+    "work/module-move-def",
+    "Moved module: src/utils/format.ts becomes src/utils/date.ts, with every importer updated",
+)
+def _module_move_def(root: Path) -> None:
+    source = root / "src/utils/format.ts"
+    _write(root, "src/utils/date.ts", source.read_text(encoding="utf-8"))
+    source.unlink()
+    importers = 0
+    for path in sorted((root / "src").rglob("*.ts*")):
+        content = path.read_text(encoding="utf-8")
+        if "'@/utils/format'" in content:
+            path.write_text(content.replace("'@/utils/format'", "'@/utils/date'"), encoding="utf-8", newline="\n")
+            importers += 1
+    if importers == 0:
+        raise AssertionError("no importer of @/utils/format found")
+
+
+@branch(
+    "work/http-page-size-def",
+    "Behaviour over HTTP: GET /discussions returns pages of 25 instead of 10",
+)
+def _http_page_size_def(root: Path) -> None:
+    handlers = "src/testing/mocks/handlers/discussions.ts"
+    _edit(root, handlers, "Math.ceil(total / 10)", "Math.ceil(total / 25)")
+    _edit(root, handlers, "take: 10,", "take: 25,")
+    _edit(root, handlers, "skip: 10 * (page - 1),", "skip: 25 * (page - 1),")
+
+
+@branch(
+    "work/ambient-config-def",
+    "Shared settings: every query now retries twice (queryConfig.queries.retry false -> 2)",
+)
+def _ambient_config_def(root: Path) -> None:
+    _edit(root, "src/lib/react-query.ts", "    retry: false,\n", "    retry: 2,\n")
+
+
+@branch(
+    "work/policy-def",
+    "Policy table: only admins may delete comments (POLICIES['comment:delete'])",
+)
+def _policy_def(root: Path) -> None:
+    _edit(
+        root,
+        "src/lib/authorization.tsx",
+        "  'comment:delete': (user: User, comment: Comment) => {\n"
+        "    if (user.role === 'ADMIN') {\n"
+        "      return true;\n"
+        "    }\n\n"
+        "    if (user.role === 'USER' && comment.author?.id === user.id) {\n"
+        "      return true;\n"
+        "    }\n\n"
+        "    return false;\n"
+        "  },\n",
+        "  'comment:delete': (user: User, _comment: Comment) => {\n"
+        "    return user.role === 'ADMIN';\n"
+        "  },\n",
+    )
+
+
+@branch(
+    "work/same-value-def",
+    "Control same value: the 'discussions' query key moves into a named constant",
+)
+def _same_value_def(root: Path) -> None:
+    _edit(
+        root,
+        "src/features/discussions/api/get-discussions.ts",
+        "export const getDiscussionsQueryOptions = ({",
+        "export const DISCUSSIONS_KEY = 'discussions';\n\nexport const getDiscussionsQueryOptions = ({",
+    )
+    _edit(
+        root,
+        "src/features/discussions/api/get-discussions.ts",
+        "    queryKey: page ? ['discussions', { page }] : ['discussions'],\n",
+        "    queryKey: page ? [DISCUSSIONS_KEY, { page }] : [DISCUSSIONS_KEY],\n",
+    )
+
+
+@branch(
+    "work/unused-part-def",
+    "Control unused part: the profile page moves to /app/account (paths.app.profile)",
+)
+def _unused_part_def(root: Path) -> None:
+    _edit(
+        root,
+        "src/config/paths.ts",
+        "      path: 'profile',\n      getHref: () => '/app/profile',\n",
+        "      path: 'account',\n      getHref: () => '/app/account',\n",
+    )
+
+
+@branch("work/module-move-use", "Moved module consumer: new code imports formatDate from @/utils/format")
+def _module_move_use(root: Path) -> None:
+    _write(
+        root,
+        "src/features/discussions/utils/posted-label.ts",
+        """import { formatDate } from '@/utils/format';
+
+export const postedLabel = (createdAt: number) =>
+  `Posted ${formatDate(createdAt)}`;
+""",
+    )
+    _write(
+        root,
+        "src/features/discussions/__tests__/posted-label.test.ts",
+        """import { postedLabel } from '../utils/posted-label';
+
+test('labels a discussion with the day it was posted', () => {
+  const createdAt = new Date(2026, 0, 15, 9, 30).getTime();
+  expect(postedLabel(createdAt)).toBe('Posted January 15, 2026 9:30 AM');
+});
+""",
+    )
+
+
+@branch("work/http-page-size-use", "HTTP behaviour consumer: expects the first page of discussions to hold 10")
+def _http_page_size_use(root: Path) -> None:
+    _write(
+        root,
+        "src/features/discussions/utils/has-more.ts",
+        """import { getDiscussions } from '../api/get-discussions';
+
+export const FIRST_PAGE_SIZE = 10;
+
+export const firstPageIsFull = async (): Promise<boolean> => {
+  const { data } = await getDiscussions(1);
+  return data.length === FIRST_PAGE_SIZE;
+};
+""",
+    )
+    _write(
+        root,
+        "src/features/discussions/__tests__/has-more.test.ts",
+        """import {
+  createDiscussion,
+  createUser,
+  loginAsUser,
+} from '@/testing/test-utils';
+
+import { firstPageIsFull } from '../utils/has-more';
+
+test('the first page is full once there are more than ten discussions', async () => {
+  const user = await createUser();
+  await loginAsUser(user);
+  for (let i = 0; i < 12; i++) {
+    await createDiscussion({ teamId: user.teamId, authorId: user.id });
+  }
+  expect(await firstPageIsFull()).toBe(true);
+});
+""",
+    )
+
+
+@branch("work/ambient-config-use", "Shared settings consumer: shows an error as soon as the discussions request fails")
+def _ambient_config_use(root: Path) -> None:
+    _write(
+        root,
+        "src/features/discussions/components/discussions-status.tsx",
+        """import { useDiscussions } from '../api/get-discussions';
+
+export const DiscussionsStatus = () => {
+  const discussionsQuery = useDiscussions({});
+
+  if (discussionsQuery.isError) {
+    return <p>Discussions are unavailable</p>;
+  }
+
+  return <p>Discussions are online</p>;
+};
+""",
+    )
+    _write(
+        root,
+        "src/features/discussions/__tests__/discussions-status.test.tsx",
+        """import { HttpResponse, http } from 'msw';
+
+import { env } from '@/config/env';
+import { server } from '@/testing/mocks/server';
+import { renderApp, screen } from '@/testing/test-utils';
+
+import { DiscussionsStatus } from '../components/discussions-status';
+
+test('says so when discussions fail to load', async () => {
+  server.use(
+    http.get(`${env.API_URL}/discussions`, () =>
+      HttpResponse.json({ message: 'down' }, { status: 500 }),
+    ),
+  );
+  await renderApp(<DiscussionsStatus />);
+  expect(
+    await screen.findByText('Discussions are unavailable'),
+  ).toBeInTheDocument();
+});
+""",
+    )
+
+
+@branch("work/policy-use", "Policy table consumer: a comment's author may delete it, "
+                           "read through POLICIES['comment:delete']")
+def _policy_use(root: Path) -> None:
+    _write(
+        root,
+        "src/features/comments/utils/deletable-comments.ts",
+        """import { POLICIES } from '@/lib/authorization';
+import { Comment, User } from '@/types/api';
+
+export const deletableComments = (user: User, comments: Comment[]) =>
+  comments.filter((comment) => POLICIES['comment:delete'](user, comment));
+""",
+    )
+    _write(
+        root,
+        "src/features/comments/__tests__/deletable-comments.test.ts",
+        """import { Comment, User } from '@/types/api';
+
+import { deletableComments } from '../utils/deletable-comments';
+
+test('authors can delete their own comments', () => {
+  const author = { id: 'u1', role: 'USER' } as User;
+  const other = { id: 'u2', role: 'USER' } as User;
+  const mine = { id: 'c1', author } as Comment;
+  const theirs = { id: 'c2', author: other } as Comment;
+  expect(deletableComments(author, [mine, theirs])).toEqual([mine]);
+});
+""",
+    )
+
+
+@branch("work/same-value-use", "Control same value consumer: invalidates the key getDiscussionsQueryOptions returns")
+def _same_value_use(root: Path) -> None:
+    _write(
+        root,
+        "src/features/discussions/utils/invalidate-discussions.ts",
+        """import { QueryClient } from '@tanstack/react-query';
+
+import { getDiscussionsQueryOptions } from '../api/get-discussions';
+
+export const invalidateDiscussions = (queryClient: QueryClient) =>
+  queryClient.invalidateQueries({
+    queryKey: getDiscussionsQueryOptions().queryKey,
+  });
+""",
+    )
+    _write(
+        root,
+        "src/features/discussions/__tests__/invalidate-discussions.test.ts",
+        """import { QueryClient } from '@tanstack/react-query';
+
+import { invalidateDiscussions } from '../utils/invalidate-discussions';
+
+test('marks the cached discussions as stale', async () => {
+  const queryClient = new QueryClient();
+  queryClient.setQueryData(['discussions'], { data: [] });
+  await invalidateDiscussions(queryClient);
+  expect(queryClient.getQueryState(['discussions'])?.isInvalidated).toBe(true);
+});
+""",
+    )
+
+
+@branch("work/unused-part-use", "Control unused part consumer: links to the users page (paths.app.users)")
+def _unused_part_use(root: Path) -> None:
+    _write(
+        root,
+        "src/features/users/utils/users-link.ts",
+        """import { paths } from '@/config/paths';
+
+export const usersLink = () => ({
+  label: 'Users',
+  href: paths.app.users.getHref(),
+});
+""",
+    )
+    _write(
+        root,
+        "src/features/users/__tests__/users-link.test.ts",
+        """import { usersLink } from '../utils/users-link';
+
+test('links to the users page', () => {
+  expect(usersLink()).toEqual({ label: 'Users', href: '/app/users' });
+});
+""",
+    )
+
+
 def build_branches(repo_root: Path) -> dict[str, str]:
     base = _git(repo_root, "rev-parse", "main")
     if base != EXPECTED_BASE_SHA:

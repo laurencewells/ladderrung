@@ -1,4 +1,10 @@
 {
   "schema_version": "grounding-gaps/1",
-  "gaps": []
+  "gaps": [
+    {
+      "item_id": "case:error_text",
+      "reason": "Asked for verification instead of asking about the text: the change to findById is met, but its new value isn't given, so no question can be put. The pair is still verified, so nothing is silent.",
+      "note": "Learned case, 2026-12-23"
+    }
+  ]
 }

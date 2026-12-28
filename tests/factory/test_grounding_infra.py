@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -21,10 +21,12 @@ from rung.factory.ir import (
     CommitGraph,
     Contract,
     FileFacts,
+    Question,
     Reference,
     Span,
     Symbol,
     Uncertainty,
+    ValueChange,
     Wave,
     WavePlan,
 )
@@ -36,6 +38,7 @@ from tests.factory.grounding.runner import (
     StackScorecard,
     _bundle_heads,
     _ensure_extracted_repo,
+    _evaluate_case,
     _evaluate_gate,
     _evaluate_queue,
     _repo_matches_bundle,
@@ -50,6 +53,7 @@ from tests.factory.grounding.schema import (
     MANDATORY_CATEGORIES,
     GateScenario,
     QueueScenario,
+    WitnessSummary,
     load_stack_gaps,
     load_stack_oracle,
     load_witness_summary,
@@ -409,7 +413,7 @@ def full_bundle_template(tmp_path_factory: pytest.TempPathFactory) -> _BundleTem
             "left": "work/default-def",
             "right": "work/default-use",
             "ground_truth": "breaks_merged",
-            "expected_outcome": "serialize",  # 2026-12-19 (Larry: zero false holds): a default meeting is not proof
+            "expected_outcome": "serialize",  # 2026-12-19 (policy: zero false holds): a default meeting is not proof
             "expected_kind": "default",
             "expected_target_substring": "scale",
             "unrelated_branch": None,
@@ -1301,15 +1305,15 @@ def test_runner_scorecard_format_and_compare_markers(
     )
     baseline_dict = scorecard_to_dict(baseline_full)
     rendered_base = format_scorecard(baseline_full)
-    assert "Collisions" in rendered_base
-    assert "Indirect" in rendered_base
-    assert "Uncertain" in rendered_base
-    assert "False Holds" in rendered_base
-    assert "K-MR Queues" in rendered_base
-    assert "Gate" in rendered_base
+    # the counts are what happened, known gap or not; the gap is marked and explained
+    assert "4 planted merges on 1 app: 3 as expected, 1 known gap, 0 surprises" in rendered_base
+    for label in ("Merges that break", "stopped for certain", "sent to verification", "MISSED, nothing said"):
+        assert label in rendered_base
+    assert "FALSE ALARM, held or asked" in rendered_base
+    assert "Queue scenarios right" in rendered_base
+    assert "Gate scenarios right" in rendered_base
     assert "p95" in rendered_base
-    assert "0/1" in rendered_base  # Uncertain raw truth count despite known_gaps entry
-    assert "[known_gap]" in rendered_base
+    assert "poisoned unrelated" in rendered_base
 
     # Now fix scoped_uncertain -> verify +FIXED and -REGRESSED markers
     fixed_stack_dir, fixed_spy = _materialize_stack(
@@ -1399,8 +1403,63 @@ def test_witness_ts_react_loads_env_example_without_writing_dot_env(
 
 def test_format_scorecard_empty_stacks() -> None:
     rendered = format_scorecard(FullScorecard(stacks=(), total_duration_ms=0.0))
-    assert "Stack" in rendered
-    assert "Collisions" in rendered
+    assert "0 planted merges on 0 apps" in rendered
+    assert "Merges that break" in rendered
+
+
+def _case(case_id: str, truth: str, expected: str, actual: str, *, passed: bool, gap: str | None = None) -> CaseResult:
+    return CaseResult(case_id, case_id, expected, actual, passed, gap, 1.0, "ok" if passed else "no meeting", (),
+                      ground_truth=truth)
+
+
+def _two_stack_report() -> str:
+    breaks, safe = "breaks_merged", "safe_merged"
+    first = replace(_stack_card(), stack="go-gin", cases=(
+        _case("route_contract", breaks, "hold", "hold", passed=True),
+        _case("behaviour_over_http", breaks, "serialize", "clear", passed=False, gap="routes carry no behaviour"),
+        _case("control_unrelated", safe, "clear", "clear", passed=True),
+    ))
+    second = replace(_stack_card(), stack="ts-react", cases=(
+        _case("route_contract", breaks, "hold", "clear", passed=False),
+        _case("policy_by_key", breaks, "ask", "ask", passed=True),
+        _case("control_unrelated", safe, "clear", "hold", passed=False),
+    ))
+    return format_scorecard(FullScorecard(stacks=(first, second), total_duration_ms=1.0))
+
+
+def _row(rendered: str, label: str) -> list[str]:
+    line = next(ln for ln in rendered.splitlines() if ln.strip().startswith(label))
+    return line.strip()[len(label):].split()
+
+
+def test_scorecard_counts_what_happened_to_breaking_and_safe_merges() -> None:
+    rendered = _two_stack_report()
+    assert "6 planted merges on 2 apps: 3 as expected, 1 known gap, 2 surprises" in rendered
+    assert _row(rendered, "Merges that break") == ["2", "2", "4"]
+    assert _row(rendered, "stopped for certain") == ["1", "0", "1"]
+    assert _row(rendered, "agent asked") == ["0", "1", "1"]
+    assert _row(rendered, "MISSED, nothing said") == ["1", "1", "2"]
+    assert _row(rendered, "Merges that are safe") == ["1", "1", "2"]
+    assert _row(rendered, "let through") == ["1", "0", "1"]
+    assert _row(rendered, "FALSE ALARM, held or asked") == ["0", "1", "1"]
+
+
+def test_scorecard_grid_says_what_each_planted_merge_got() -> None:
+    rendered = _two_stack_report()
+    assert _row(rendered, "route contract") == ["held", "MISSED!"]
+    assert _row(rendered, "behaviour over http") == ["MISSED*", "-"]
+    assert _row(rendered, "policy by key") == ["-", "asked"]
+    assert _row(rendered, "unrelated") == ["let", "through", "HELD!"]
+
+
+def test_scorecard_lists_surprises_apart_from_known_gaps() -> None:
+    rendered = _two_stack_report()
+    surprises, gaps = rendered.index("Surprises"), rendered.index("Known gaps")
+    assert surprises < gaps
+    assert "go-gin behaviour_over_http" in rendered[gaps:]
+    assert "routes carry no behaviour" in rendered[gaps:]
+    assert "ts-react route_contract: wanted hold, got clear" in rendered[surprises:gaps]
+    assert rendered.isascii()  # a Windows console prints it as it is
 
 
 def test_evaluate_queue_rejects_split_parallel_waves(
@@ -1744,3 +1803,98 @@ def test_runner_check_flag_exits_nonzero_only_on_a_miss(
     assert runner_main([]) == 0  # without --check the runner only reports
     assert runner_main(["--check"]) == 1
     assert "go-gin case c1: expected hold, got clear" in capsys.readouterr().out
+
+
+def _asked(raw: dict[str, object], **fields: object) -> dict[str, object]:
+    """The demo oracle with its default case expecting a question."""
+    cases = [dict(c) for c in raw["cases"]]  # type: ignore[attr-defined]
+    for c in cases:
+        if c["category"] == "default_collision":
+            c.update(expected_outcome="ask", expected_kind="", expected_target_substring="lib.ts#size", **fields)
+    return {**raw, "cases": cases}
+
+
+def _question(old: str = "10", new: str = "25", target: str = "ts:src/lib.ts#size") -> Question:
+    spot = Span("src/lib.ts", 1, 1, 1, 1)
+    change = ValueChange(old=old, new=new, known=True, consumer_id="ts:src/use.ts#pages", changed_id=target,
+                         path=("ts:src/use.ts#pages", target), changed_by="work/default-def", digest="sha256:d",
+                         changed_at=spot, used_at=spot)
+    return Question(id="v1:q", ref="work/default-use", text="t", change=change)
+
+
+def test_an_ask_case_needs_exactly_its_question(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, full_bundle_template: _BundleTemplate
+) -> None:
+    stack_dir, spy = _materialize_stack(tmp_path, full_bundle_template)
+    path = stack_dir / "oracle.json"
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps(_asked(raw, expected_old="10", expected_new="25")), encoding="utf-8")
+    oracle = load_stack_oracle(stack_dir)
+    case = next(c for c in oracle.cases if c.expected_outcome == "ask")
+    assert (case.expected_old, case.expected_new) == ("10", "25")
+    calls: list[dict[str, object]] = []
+
+    def outcome(*questions: Question, held: tuple[str, ...] = ()) -> bool:
+        def plan(*_a: object, **kw: object) -> WavePlan:
+            calls.append(kw)
+            return WavePlan(base_ref=case.left, base_sha=oracle.base_sha, env_hash="e", plan_hash="p", mrs=(),
+                            interactions=(), waves=(), held=held, repair_tickets=(), questions=questions)
+
+        monkeypatch.setattr("tests.factory.grounding.runner.build_plan", plan)
+        res = _evaluate_case(tmp_path, oracle, case, spy, GraphCache(tmp_path / "ir"), {})
+        assert res.actual_outcome == ("hold" if held else "ask" if questions else "clear")
+        return res.passed
+
+    assert outcome(_question())
+    assert calls[-1]["base"] == case.left and calls[-1]["refs"] == [case.right]
+    assert calls[-1]["value_changes"] == "ask"
+    assert not outcome()
+    assert not outcome(_question(), _question())
+    assert not outcome(_question(new="50"))
+    assert not outcome(_question(target="ts:src/other.ts#size"))
+    assert not outcome(_question(), held=(case.right,))
+
+    path.write_text(json.dumps(_asked(raw, expected_old=10)), encoding="utf-8")
+    with pytest.raises(ValueError, match="expected_old"):
+        load_stack_oracle(stack_dir)
+
+
+def test_a_clear_case_with_a_question_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, full_bundle_template: _BundleTemplate
+) -> None:
+    stack_dir, spy = _materialize_stack(tmp_path, full_bundle_template)
+    oracle = load_stack_oracle(stack_dir)
+    case = next(c for c in oracle.cases if c.expected_outcome == "clear")
+
+    def passes(*questions: Question) -> bool:
+        def plan(*_a: object, **kw: object) -> WavePlan:
+            asked = kw.get("value_changes") == "ask"
+            return WavePlan(base_ref="main", base_sha=oracle.base_sha, env_hash="e", plan_hash="p", mrs=(),
+                            interactions=(), waves=(Wave(1, (case.left, case.right), "parallel_batch"),), held=(),
+                            repair_tickets=(), questions=questions if asked else ())
+
+        monkeypatch.setattr("tests.factory.grounding.runner.build_plan", plan)
+        res = _evaluate_case(tmp_path, oracle, case, spy, GraphCache(tmp_path / "ir"), {})
+        assert questions == () or "question" in res.detail
+        return res.passed
+
+    assert passes()
+    assert not passes(_question())
+
+
+def test_the_witness_tool_passes_its_time_limit_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.factory.grounding import witness
+
+    (tmp_path / "ts-react").mkdir()
+    (tmp_path / "ts-react" / "oracle.json").write_text("{}", encoding="utf-8")
+    seen: list[object] = []
+
+    def verify(_stack_dir: Path, **kw: object) -> WitnessSummary:
+        seen.append(kw.get("timeout_s"))
+        return WitnessSummary("v", "ts-react", "b", "o", "a", "now", ())
+
+    monkeypatch.setattr(witness, "verify_stack_witnesses", verify)
+    args = ["--stack", "ts-react", "--root", str(tmp_path)]
+    assert witness.main(args) == 0
+    assert witness.main([*args, "--timeout", "900"]) == 0
+    assert seen == [120.0, 900.0]

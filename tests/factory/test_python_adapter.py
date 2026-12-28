@@ -3781,7 +3781,8 @@ def test_testclient_annotation_query_string_and_request_verb_read_the_route(tmp_
         for c in graph_client.files[path].contracts
         if c.kind == "route" and c.mode == "read"
     )
-    assert set(reads) == {("GET", "api", "items", "*")}
+    # `item_id = "5"` is bound once, so the f-string reads `/api/items/5` (2026-12-22), still the `{item_id}` route.
+    assert set(reads) == {("GET", "api", "items", "*"), ("GET", "api", "items", "5")}
     d_rename = compute_delta("work/rename", fork_graph, graph_rename, [_HTTP_ITEMS])
     d_client = compute_delta("work/client", fork_graph, graph_client, ["backend/tests/test_items.py", _HTTP_CLIENT])
     hits = compare_deltas("work/client", d_client, "work/rename", d_rename)
@@ -3789,6 +3790,214 @@ def test_testclient_annotation_query_string_and_request_verb_read_the_route(tmp_
     # An unknown receiver with a URL-like first argument is a scoped dynamic route read, not silence.
     unc = [u.kind for u in graph_unknown.files[_HTTP_CLIENT].uncertainties]
     assert unc == ["dynamic_route_read"]
+
+
+# A URL bound once to a local (2026-12-22): `url = f"..."` then `client.post(url, ...)` reads the route. A name that
+# may carry another value (rebound, a parameter, shadowed in a nested scope, global) stays a scoped uncertainty.
+_HTTP_BOUND_TEST = "backend/tests/test_bound.py"
+
+
+def _bound_client(body: str) -> str:
+    return (
+        "from fastapi.testclient import TestClient\n\n"
+        "from app.core.config import settings\n\n\n"
+        f"def test_it(client: TestClient, other: str) -> None:\n{body}"
+    )
+
+
+_BOUND_URL = '    url = f"{settings.API_V1_STR}/items/"\n    client.post(url, json={})\n    client.post(url, json={})\n'
+_BOUND_CHAIN = '    base = "/api/items"\n    url = base + "/7"\n    client.get(url)\n'
+
+
+def _route_reads_and_uncertainties(tmp_path: Path, body: str) -> tuple[set[tuple[str, ...]], list[str]]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    root, sha = _init_py_repo(tmp_path, {**_HTTP_BASE, _HTTP_BOUND_TEST: _bound_client(body)})
+    with PythonAdapter(root) as adapter:
+        facts = adapter.extract(root, sha).files[_HTTP_BOUND_TEST]
+    reads = {c.key_parts for c in facts.contracts if c.kind == "route" and c.mode == "read"}
+    return reads, [u.kind for u in facts.uncertainties]
+
+
+def test_url_bound_once_to_a_local_reads_the_route(tmp_path: Path) -> None:
+    assert _route_reads_and_uncertainties(tmp_path / "one", _BOUND_URL) == ({("POST", "api", "v1", "items")}, [])
+    assert _route_reads_and_uncertainties(tmp_path / "chain", _BOUND_CHAIN) == ({("GET", "api", "items", "7")}, [])
+
+
+@pytest.mark.parametrize(
+    "why, body",
+    [
+        ("rebound", '    url = "/api/items/"\n    url = other\n    client.post(url)\n'),
+        ("augmented", '    url = "/api/items/"\n    url += other\n    client.post(url)\n'),
+        ("loop target", '    url = "/api/items/"\n    for url in [other]:\n        pass\n    client.post(url)\n'),
+        ("parameter", "    client.post(other)\n"),
+        ("nested scope", '    url = "/api/items/"\n    [client.post(url) for url in [other]]\n'),
+        ("lambda", '    url = "/api/items/"\n    f = lambda url: client.post(url)\n    f(other)\n'),
+        ("global", '    global url\n    url = "/api/items/"\n    client.post(url)\n'),
+        ("walrus", '    url = "/api/items/"\n    if (url := other):\n        pass\n    client.post(url)\n'),
+        ("deleted", '    url = "/api/items/"\n    del url\n    client.post(url)\n'),
+    ],
+)
+def test_a_name_that_may_carry_another_url_stays_a_scoped_uncertainty(tmp_path: Path, why: str, body: str) -> None:
+    reads, unc = _route_reads_and_uncertainties(tmp_path, body)
+    assert "dynamic_route_read" in unc, why
+
+
+@pytest.mark.parametrize(
+    "why, body",
+    [
+        ("parameter shadows a module constant", '    url = API + "/7"\n    client.get(url)\n'),
+        ("direct use of the shadowing parameter", '    client.get(API + "/7")\n'),
+        (
+            "local bound in both branches",
+            '    if other:\n        BASE = "/api/other"\n    else:\n        BASE = "/api/third"\n'
+            '    client.get(BASE + "/7")\n',
+        ),
+        ("f-string with a conversion", '    BASE2 = other\n    client.get(f"{BASE2!s}/7")\n'),
+        (
+            "nested function reads an enclosing rebound name",
+            '    if other:\n        BASE = "/api/other"\n    else:\n        BASE = "/api/third"\n'
+            "    def go() -> None:\n        client.get(BASE)\n    go()\n",
+        ),
+    ],
+)
+def test_a_name_the_function_binds_never_reads_the_module_constant(tmp_path: Path, why: str, body: str) -> None:
+    """A name bound in the function (or an enclosing one) is not the module's constant of that name (2026-12-22
+    review): its read is a scoped uncertainty, never the module value."""
+    root, sha = _init_py_repo(
+        tmp_path,
+        {
+            **_HTTP_BASE,
+            _HTTP_BOUND_TEST: (
+                "from fastapi.testclient import TestClient\n\n"
+                'API = "/api/items"\nBASE = "/api/items"\nBASE2 = "/api/items"\n\n\n'
+                f"def test_it(client: TestClient, other: str, API: str) -> None:\n{body}"
+            ),
+        },
+    )
+    with PythonAdapter(root) as adapter:
+        facts = adapter.extract(root, sha).files[_HTTP_BOUND_TEST]
+    reads = {c.key_parts for c in facts.contracts if c.kind == "route" and c.mode == "read"}
+    assert ("GET", "api", "items", "7") not in reads and ("GET", "api", "items") not in reads, why
+    # Never a `**` wildcard read either: a wildcard can meet an unrelated route (2026-12-22 review round 4).
+    assert reads == set(), why
+    assert "dynamic_route_read" in [u.kind for u in facts.uncertainties], why
+
+
+@pytest.mark.parametrize(
+    "why, module",
+    [
+        (
+            "module-level loop rebinds an imported constant",
+            "from app.constants import BASE\n\nfor BASE in ['/x', '/y']:\n    client.get(f'{BASE}/items/7')\n",
+        ),
+        (
+            "module-level loop rebinds settings",
+            "from app.core.config import settings\n\nfor settings in [None]:\n"
+            "    client.get(f'{settings.API_V1_STR}/items/7')\n",
+        ),
+        ("module constant bound twice", "BASE = '/api'\nBASE = '/other'\nclient.get(BASE + '/items/7')\n"),
+        (
+            "a function writes the module name through global",
+            "BASE = '/api'\n\n\ndef set_base() -> None:\n    global BASE\n    BASE = '/other'\n\n\n"
+            "def f() -> None:\n    url = f'{BASE}/items/7'\n    client.get(url)\n",
+        ),
+        (
+            "a star import may rebind the module name",
+            "BASE = '/api'\nfrom app.star import *  # noqa\n\n\n"
+            "def f() -> None:\n    url = f'{BASE}/items/7'\n    client.get(url)\n",
+        ),
+        (
+            "a walrus in a module-level comprehension rebinds the module name",
+            "BASE = '/api'\n_ = [(BASE := '/other') for _ in range(1)]\n\n\n"
+            "def f() -> None:\n    url = f'{BASE}/items/7'\n    client.get(url)\n",
+        ),
+        (
+            "client base from a parameter shadowing a module constant",
+            "import httpx\n\nBASE = '/api'\n\n\ndef f(BASE: str) -> None:\n"
+            "    c = httpx.Client(base_url=f'{BASE}')\n    c.get('/items/7')\n",
+        ),
+        (
+            "client base from a local rebinding a module constant",
+            "import httpx\n\nBASE = '/api'\n\n\ndef f(other: str) -> None:\n    BASE = other\n"
+            "    c = httpx.Client(base_url=BASE)\n    c.get('/items/7')\n",
+        ),
+    ],
+)
+def test_a_rebound_module_name_never_reads_its_constant(tmp_path: Path, why: str, module: str) -> None:
+    """Review round 2: module-level rebinding and the client constructor's base honour shadowing too."""
+    head = "import httpx\n\nclient = httpx.Client()\n"
+    star = {"backend/app/star.py": "BASE = '/other'\n"}
+    root, sha = _init_py_repo(tmp_path, {**_HTTP_BASE, **star, _HTTP_BOUND_TEST: head + module})
+    with PythonAdapter(root) as adapter:
+        facts = adapter.extract(root, sha).files[_HTTP_BOUND_TEST]
+    reads = {c.key_parts for c in facts.contracts if c.kind == "route" and c.mode == "read"}
+    assert not reads & {("GET", "api", "items", "7"), ("GET", "api", "v1", "items", "7")}, (why, reads)
+    assert not any("**" in r for r in reads), (why, reads)  # never a wildcard read (review round 4)
+
+
+def test_a_bound_url_with_an_unknown_head_is_a_scoped_uncertainty_not_a_wildcard_read(tmp_path: Path) -> None:
+    """Review round 3: through a bound local, an unreadable head is an uncertainty, never a `**` read."""
+    root, sha = _init_py_repo(
+        tmp_path,
+        {
+            **_HTTP_BASE,
+            "backend/app/twice.py": "BASE = '/api'\nBASE = '/other'\n",
+            _HTTP_BOUND_TEST: _bound_client(
+                "    from app.twice import BASE\n    url = f'{BASE}/7'\n    client.get(url)\n"
+            ),
+        },
+    )
+    with PythonAdapter(root) as adapter:
+        facts = adapter.extract(root, sha).files[_HTTP_BOUND_TEST]
+    assert [c.key_parts for c in facts.contracts if c.kind == "route" and c.mode == "read"] == []
+    assert [u.kind for u in facts.uncertainties] == ["dynamic_route_read"]
+
+
+def test_a_star_import_never_turns_a_client_read_into_a_wildcard_that_meets_another_route(tmp_path: Path) -> None:
+    """Review round 4: a client whose base may be rebound is a scoped uncertainty; it never holds against an
+    unrelated route removal through a `**` read."""
+    detail = (
+        _HTTP_BASE[_HTTP_ITEMS]
+        + '\n\n@router.get("/detail/{item_id}")\ndef detail(item_id: str) -> str:\n    return item_id\n'
+    )
+    base = {**_HTTP_BASE, _HTTP_ITEMS: detail, "backend/app/star.py": "OTHER = 1\n"}
+    consumer = (
+        "import httpx\n\nBASE = '/api/items'\nfrom app.star import *  # noqa\n\n\n"
+        "def f() -> None:\n    c = httpx.Client(base_url=BASE)\n    c.get('/7')\n"
+    )
+    hits = _pair_hits(
+        tmp_path,
+        base,
+        changed={_HTTP_ITEMS: _HTTP_BASE[_HTTP_ITEMS]},
+        consumer={_HTTP_BOUND_TEST: consumer},
+        changed_paths=[_HTTP_ITEMS],
+        consumer_path=_HTTP_BOUND_TEST,
+    )
+    assert [h for h in hits if h.kind == "contract"] == []
+
+
+def test_route_rename_meets_a_read_through_a_bound_url_and_not_another_route(tmp_path: Path) -> None:
+    rename = {
+        _HTTP_ITEMS: _HTTP_BASE[_HTTP_ITEMS].replace('@router.get("/{item_id}")', '@router.get("/by-id/{item_id}")')
+    }
+    hits = _pair_hits(
+        tmp_path / "hit",
+        _HTTP_BASE,
+        changed=rename,
+        consumer={_HTTP_BOUND_TEST: _bound_client(_BOUND_CHAIN)},
+        changed_paths=[_HTTP_ITEMS],
+        consumer_path=_HTTP_BOUND_TEST,
+    )
+    assert [(h.kind, h.target) for h in hits] == [("contract", "route:http:app:GET/api/items/*")]
+    clear = _pair_hits(
+        tmp_path / "clear",
+        _HTTP_BASE,
+        changed=rename,
+        consumer={_HTTP_BOUND_TEST: _bound_client(_BOUND_CHAIN.replace("client.get(url)", "client.post(url)"))},
+        changed_paths=[_HTTP_ITEMS],
+        consumer_path=_HTTP_BOUND_TEST,
+    )
+    assert clear == []
 
 
 def test_double_star_matches_any_run_of_segments_in_route_matching() -> None:
@@ -4152,3 +4361,20 @@ def test_a_prefix_made_unreadable_in_its_config_file_and_an_already_dark_prefix_
     assert "contract" not in kinds and "uncertain" in kinds
     d_title = compute_delta("work/title", base2, title, [main_path])
     assert not any(u.kind == "unresolved_include_router" for u in d_title.new_uncertainties)
+
+
+def test_route_defines_name_the_handler_that_answers_them(tmp_path: Path) -> None:
+    # HANDOFF 2026-12-23 (route behaviour): the decorated function answers the route, in every file that carries
+    # the define (the routes file and each file on its mount chain).
+    root, fork_sha = _init_py_repo(tmp_path, _BASE_FASTAPI_FILES)
+    with PythonAdapter(root) as adapter:
+        graph = adapter.extract(root, fork_sha)
+    handlers = {
+        (path, c.key_parts): c.handlers
+        for path, ff in graph.files.items()
+        for c in ff.contracts
+        if c.kind == "route" and c.mode == "define"
+    }
+    items = {k: v for k, v in handlers.items() if k[1] == ("GET", "api", "v1", "items")}
+    assert items
+    assert set(items.values()) == {("py:backend/app/api/routes/items.py#read_items",)}

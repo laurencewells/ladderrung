@@ -104,7 +104,7 @@ _DIRECT = "import { x } from './lib';\n\nexport function show(): string {\n  ret
 
 @pytest.mark.parametrize("a_on_main", [True, False], ids=["stale-check", "pair"])
 def test_a_direct_call_to_a_function_whose_body_changed_is_serialized_not_held(tmp_path: Path, a_on_main: bool) -> None:
-    # Policy (b), Larry 2026-12-17: "the function's insides changed" is not proof. In the replays of 104 real factory
+    # Policy (b), 2026-12-17: "the function's insides changed" is not proof. In the replays of 104 real factory
     # attempts it held 2 real clashes and 2 harmless merges. The meeting keeps its kind and goes to serialized
     # verification, like an indirect one.
     plan = _plan(tmp_path, _DIRECT, a_on_main=a_on_main)

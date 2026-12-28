@@ -1,4 +1,15 @@
 {
   "schema_version": "grounding-gaps/1",
-  "gaps": []
+  "gaps": [
+    {
+      "item_id": "case:changed_constant",
+      "reason": "Silent miss: DEFAULT_LIMIT changes and its reader's body doesn't, so nothing meets the code that relies on Pagination's default. Rust has no value graph yet.",
+      "note": "Learned case, 2026-12-23"
+    },
+    {
+      "item_id": "case:error_text",
+      "reason": "Silent miss: the message is the text of an #[error(...)] attribute, and the client that compares it reaches it only through the route.",
+      "note": "Learned case, 2026-12-23"
+    }
+  ]
 }

@@ -713,6 +713,271 @@ def test_unrelated_formatting_and_health_check() -> None:
     )
 
 
+# Learned cases: each repeats a clash, a miss or a false alarm recorded in a factory run
+# (`learned_from` in oracle.json).
+# They come after every older branch, so the older branches keep their timestamps and commit SHAs.
+
+
+@branch("work/rename-def", "Renamed function: crud.get_user_by_email -> crud.find_user_by_email, callers updated")
+def _rename_def(root: Path) -> None:
+    changed = 0
+    for path in sorted((root / "backend").rglob("*.py")):
+        content = path.read_text(encoding="utf-8")
+        if "get_user_by_email" in content:
+            path.write_text(
+                content.replace("get_user_by_email", "find_user_by_email"), encoding="utf-8", newline="\n"
+            )
+            changed += 1
+    if changed == 0:
+        raise AssertionError("no use of get_user_by_email found")
+
+
+@branch("work/http-order-def", "Behaviour over HTTP: GET /items/ lists items by title instead of newest first")
+def _http_order_def(root: Path) -> None:
+    _edit(
+        root,
+        "backend/app/api/routes/items.py",
+        "order_by(col(Item.created_at).desc())",
+        "order_by(col(Item.title))",
+        count=2,
+    )
+
+
+@branch("work/setting-def", "Changed setting: password reset links live 1 hour instead of 48")
+def _setting_def(root: Path) -> None:
+    _edit(
+        root,
+        "backend/app/core/config.py",
+        "    EMAIL_RESET_TOKEN_EXPIRE_HOURS: int = 48\n",
+        "    EMAIL_RESET_TOKEN_EXPIRE_HOURS: int = 1\n",
+    )
+
+
+@branch("work/convention-def", "Convention: reading somebody else's item answers 404 instead of 403")
+def _convention_def(root: Path) -> None:
+    _edit(
+        root,
+        "backend/app/api/routes/items.py",
+        '        raise HTTPException(status_code=403, detail="Not enough permissions")\n'
+        "    return item\n\n\n"
+        '@router.post("/", response_model=ItemPublic)\n',
+        '        raise HTTPException(status_code=404, detail="Item not found")\n'
+        "    return item\n\n\n"
+        '@router.post("/", response_model=ItemPublic)\n',
+    )
+
+
+@branch("work/same-value-def", "Control same value: read_items' default limit moves into DEFAULT_PAGE_SIZE, still 100")
+def _same_value_def(root: Path) -> None:
+    _edit(
+        root,
+        "backend/app/api/routes/items.py",
+        'router = APIRouter(prefix="/items", tags=["items"])\n',
+        'router = APIRouter(prefix="/items", tags=["items"])\n\nDEFAULT_PAGE_SIZE = 100\n',
+    )
+    _edit(
+        root,
+        "backend/app/api/routes/items.py",
+        "    session: SessionDep, current_user: CurrentUser, skip: int = 0, limit: int = 100\n",
+        "    session: SessionDep,\n    current_user: CurrentUser,\n    skip: int = 0,\n"
+        "    limit: int = DEFAULT_PAGE_SIZE,\n",
+    )
+
+
+@branch("work/rename-use", "Renamed function consumer: new code calls crud.get_user_by_email")
+def _rename_use(root: Path) -> None:
+    _write(
+        root,
+        "backend/app/signup_checks.py",
+        """from sqlmodel import Session
+
+from app import crud
+
+
+def email_is_taken(session: Session, email: str) -> bool:
+    return crud.get_user_by_email(session=session, email=email) is not None
+""",
+    )
+    _write(
+        root,
+        "backend/tests_witness/test_rename_use.py",
+        _WITNESS_PRELUDE
+        + """
+
+def test_the_first_superuser_email_is_taken() -> None:
+    app, engine, session_cls = _bootstrap_sqlite_app()
+    try:
+        from app.signup_checks import email_is_taken
+
+        with session_cls(engine) as session:
+            assert email_is_taken(session, os.environ["FIRST_SUPERUSER"])
+            assert not email_is_taken(session, "nobody@example.com")
+    finally:
+        app.dependency_overrides.clear()
+""",
+    )
+
+
+@branch("work/http-order-use", "HTTP behaviour consumer: expects GET /items/ to list the newest item first")
+def _http_order_use(root: Path) -> None:
+    _write(
+        root,
+        "backend/tests_witness/test_http_order_use.py",
+        _WITNESS_PRELUDE
+        + """
+
+def test_the_newest_item_is_listed_first() -> None:
+    app, _engine, _session_cls = _bootstrap_sqlite_app()
+    try:
+        with TestClient(app) as client:
+            headers = _superuser_headers(client)
+            for title in ("Apple", "Zebra"):
+                created = client.post("/api/v1/items/", headers=headers, json={"title": title})
+                assert created.status_code == 200, created.text
+            listed = client.get("/api/v1/items/", headers=headers)
+            assert listed.status_code == 200, listed.text
+            assert listed.json()["data"][0]["title"] == "Zebra"
+    finally:
+        app.dependency_overrides.clear()
+""",
+    )
+
+
+@branch("work/setting-use", "Changed setting consumer: support hands out reset links valid for two days")
+def _setting_use(root: Path) -> None:
+    _write(
+        root,
+        "backend/app/reset_links.py",
+        """from app.utils import generate_password_reset_token
+
+
+def build_reset_link(email: str) -> str:
+    return f"/reset-password?token={generate_password_reset_token(email)}"
+""",
+    )
+    _write(
+        root,
+        "backend/tests_witness/test_setting_use.py",
+        _WITNESS_PRELUDE
+        + """
+
+def test_a_reset_link_lasts_two_days() -> None:
+    app, _engine, _session_cls = _bootstrap_sqlite_app()
+    try:
+        import jwt
+
+        from app.reset_links import build_reset_link
+
+        token = build_reset_link("a@example.com").split("token=", 1)[1]
+        claims = jwt.decode(token, options={"verify_signature": False})
+        assert abs(claims["exp"] - claims["nbf"] - 48 * 3600) <= 2
+    finally:
+        app.dependency_overrides.clear()
+""",
+    )
+
+
+@branch("work/convention-use", "Convention consumer: a new item endpoint refuses strangers with 403, like the others")
+def _convention_use(root: Path) -> None:
+    _edit(
+        root,
+        "backend/app/api/routes/items.py",
+        '    return Message(message="Item deleted successfully")\n',
+        '    return Message(message="Item deleted successfully")\n\n\n'
+        '@router.get("/{id}/title", response_model=str)\n'
+        "def read_item_title(\n"
+        "    session: SessionDep, current_user: CurrentUser, id: uuid.UUID\n"
+        ") -> str:\n"
+        "    item = session.get(Item, id)\n"
+        "    if not item:\n"
+        '        raise HTTPException(status_code=404, detail="Item not found")\n'
+        "    if not current_user.is_superuser and (item.owner_id != current_user.id):\n"
+        '        raise HTTPException(status_code=403, detail="Not enough permissions")\n'
+        "    return item.title\n",
+    )
+    _write(
+        root,
+        "backend/tests_witness/test_convention_use.py",
+        _WITNESS_PRELUDE
+        + """
+
+def test_every_item_endpoint_refuses_strangers_the_same_way() -> None:
+    app, engine, session_cls = _bootstrap_sqlite_app()
+    try:
+        from app import crud
+        from app.models import UserCreate
+
+        with session_cls(engine) as session:
+            crud.create_user(
+                session=session,
+                user_create=UserCreate(email="stranger@example.com", password="strangerpass1"),
+            )
+        with TestClient(app) as client:
+            created = client.post("/api/v1/items/", headers=_superuser_headers(client), json={"title": "Mine"})
+            assert created.status_code == 200, created.text
+            item_id = created.json()["id"]
+            login = client.post(
+                "/api/v1/login/access-token",
+                data={"username": "stranger@example.com", "password": "strangerpass1"},
+            )
+            stranger = {"Authorization": f"Bearer {login.json()['access_token']}"}
+            whole = client.get(f"/api/v1/items/{item_id}", headers=stranger)
+            title = client.get(f"/api/v1/items/{item_id}/title", headers=stranger)
+            assert title.status_code == 403, title.text
+            assert whole.status_code == title.status_code
+    finally:
+        app.dependency_overrides.clear()
+""",
+    )
+
+
+@branch("work/bound-url-use", "Route consumer: calls the token check through a URL held in a variable")
+def _bound_url_use(root: Path) -> None:
+    _write(
+        root,
+        "backend/tests_witness/test_bound_url_use.py",
+        _WITNESS_PRELUDE
+        + """
+
+def test_token_check_through_a_url_variable() -> None:
+    app, _engine, _session_cls = _bootstrap_sqlite_app()
+    try:
+        with TestClient(app) as client:
+            headers = _superuser_headers(client)
+            url = "/api/v1/login/test-token"
+            resp = client.post(url, headers=headers)
+            assert resp.status_code == 200, resp.text
+    finally:
+        app.dependency_overrides.clear()
+""",
+    )
+
+
+@branch("work/bound-url-other", "Control other route: reads an item through a URL held in a variable")
+def _bound_url_other(root: Path) -> None:
+    _write(
+        root,
+        "backend/tests_witness/test_bound_url_other.py",
+        _WITNESS_PRELUDE
+        + """
+
+def test_read_an_item_through_a_url_variable() -> None:
+    app, _engine, _session_cls = _bootstrap_sqlite_app()
+    try:
+        with TestClient(app) as client:
+            headers = _superuser_headers(client)
+            created = client.post("/api/v1/items/", headers=headers, json={"title": "Pen"})
+            item_id = created.json()["id"]
+            url = f"/api/v1/items/{item_id}"
+            resp = client.get(url, headers=headers)
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["title"] == "Pen"
+    finally:
+        app.dependency_overrides.clear()
+""",
+    )
+
+
 def build_branches(repo_root: Path) -> dict[str, str]:
     base = _git(repo_root, "rev-parse", "main")
     if base != EXPECTED_BASE_SHA:

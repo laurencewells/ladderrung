@@ -17,7 +17,7 @@ from rung.factory.adapters import AdapterUnavailable
 from rung.factory.adapters.registry import CompositeAdapter
 from rung.factory.cache import GraphCache, default_cache_dir
 from rung.factory.git_ops import GitOpError, rev_parse
-from rung.factory.ir import WavePlan, to_dict
+from rung.factory.ir import Question, WavePlan, to_dict
 from rung.factory.planner import build_plan
 from rung.factory.runner import LandResult, execute_plan
 from rung.factory.store import SQLiteFactoryStore
@@ -86,11 +86,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
     gate_parser = subparsers.add_parser(
         "gate",
-        help="Decide one pre-merge attempt with Ladder's queue order (allow, block or defer, and the PR number).",
+        help="Decide one pre-merge attempt with Ladder's queue order (allow, block, defer or ask, and the PR number).",
     )
     gate_parser.add_argument("root", nargs="?", default=".", help="Path to the target git repository.")
     gate_parser.add_argument("--request", default="-", metavar="FILE",
-                             help="The request JSON (main_ref, candidate, peers); '-' reads stdin (default).")
+                             help="The request JSON (main_ref, candidate, peers, accepted); '-' reads stdin (default).")
     gate_parser.add_argument("--state-dir", default=None, metavar="DIR",
                              help="Where the queue order is kept (default: under Rung's cache, outside the repo).")
     gate_parser.add_argument("--ts-lib", default=None, metavar="PATH")
@@ -102,6 +102,10 @@ def _build_parser() -> argparse.ArgumentParser:
                              help="A hold against earlier in-flight tasks only: block (default) or wait for them. "
                                   "In either mode, a hold whose only proof is git text conflicts with earlier "
                                   "in-flight tasks waits.")
+    gate_parser.add_argument("--value-changes", choices=("note", "ask", "strict"), default="note",
+                             help="A value the branch relies on that main changed, or the reverse: allow with a note "
+                                  "that says how it changed (default), ask the branch's agent, or hold it when both "
+                                  "values are known (strict).")
     gate_parser.add_argument("--json", action="store_true", help="Emit the answer as JSON (always on).")
 
     land_parser = subparsers.add_parser(
@@ -115,6 +119,12 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="CMD",
         help="Verification shell command executed inside each isolated candidate worktree.",
     )
+    land_parser.add_argument("--value-changes", choices=("note", "ask", "strict"), default="note",
+                             help="A value a branch relies on that the base changed, or the reverse: land it and print "
+                                  "how it changed (default), leave the branch out and print the question (ask), or "
+                                  "hold it when both values are known (strict).")
+    land_parser.add_argument("--accept", action="append", default=[], metavar="ID",
+                             help="The id of a question whose change is fine for its branch (repeatable).")
     land_parser.add_argument(
         "--timeout",
         type=float,
@@ -345,11 +355,21 @@ def _format_plan_lines(plan: WavePlan) -> list[str]:
                 blockers = ", ".join(ticket.blocked_by) if ticket.blocked_by else "none"
                 detail = f" ({ticket.interactions[0].target})" if ticket.interactions else ""
                 lines.append(f"  {ref}: {ticket.reason_kind} blocked by {blockers}{detail}")
+    if plan.value_notes:
+        lines += ["changed values (nothing is held for these):", *(f"  {q.ref}: {q.text}" for q in plan.value_notes)]
+    return [*lines, *_format_questions(plan.questions)]
+
+
+def _format_questions(questions: Sequence[Question]) -> list[str]:
+    lines = ["asked (left out until answered):"] if questions else []
+    for q in questions:
+        lines += [f"  {q.ref}: {q.text}", f"    if that's fine: rung factory land --accept {q.id}"]
     return lines
 
 
 def _format_land_lines(plan: WavePlan, result: LandResult, *, dry_run: bool) -> list[str]:
     lines = _format_plan_lines(plan)
+    lines += _format_questions(result.questions[len(plan.questions):])  # those a landing in this run gave rise to
     landed_text = ", ".join(result.landed) if result.landed else "none"
     failed_text = ", ".join(result.failed) if result.failed else "none"
     held_text = ", ".join(result.held) if result.held else "none"
@@ -367,7 +387,8 @@ def _format_land_lines(plan: WavePlan, result: LandResult, *, dry_run: bool) -> 
     return lines
 
 
-def _compute_plan(root: Path, ns: argparse.Namespace) -> WavePlan:
+def _compute_plan(root: Path, ns: argparse.Namespace, only: tuple[str, str] | None = None) -> WavePlan:
+    """The plan the arguments ask for, or with `only` that of one commit against another (base, head)."""
     if not root.is_dir():
         raise GitOpError(f"repository path is not a directory: {root}")
     cache = None if ns.no_cache else GraphCache()
@@ -375,10 +396,13 @@ def _compute_plan(root: Path, ns: argparse.Namespace) -> WavePlan:
     with CompositeAdapter(root, ts_lib=ts_lib_path, pyright_bin=ns.pyright_bin, go_bin=ns.go_bin) as adapter:
         plan = build_plan(
             root,
-            base=ns.base,
-            pattern=ns.refs,
+            base=only[0] if only else ns.base,
+            pattern=None if only else ns.refs,
+            refs=only[1:] if only else None,
             adapter=adapter,
             cache=cache,
+            value_changes=getattr(ns, "value_changes", "note"),
+            accepted=frozenset(getattr(ns, "accept", ())),
         )
         _emit_warnings(ns.subcommand, tuple(getattr(adapter, "warnings", ())))
         return plan
@@ -421,6 +445,7 @@ def _run_gate(ns: argparse.Namespace) -> int:
             defer_s=ns.defer_s,
             pending_cap_s=ns.pending_cap_s,
             pair_holds=ns.pair_holds,
+            value_changes=ns.value_changes,
         )
     except GateRequestError as exc:  # the factory's call is wrong: say so, an agent's rebuild can't fix it
         print(json.dumps({"decision": "block", "status": "incomplete", "pr": None, "error": str(exc)[:2000],
@@ -453,6 +478,7 @@ def _run_land(ns: argparse.Namespace) -> int:
             verify_cmd=ns.verify,
             dry_run=ns.dry_run,
             timeout_s=ns.timeout,
+            replan=None if ns.value_changes == "note" else lambda base, head: _compute_plan(root, ns, (base, head)),
         )
     except (AdapterUnavailable, GitOpError) as exc:
         return _emit_error("land", str(exc), as_json=ns.json)

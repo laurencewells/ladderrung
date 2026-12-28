@@ -15,7 +15,9 @@ func (a *analyzer) run() {
 	}
 	for _, rel := range a.fileOrder {
 		a.indexFile(a.files[rel])
+		a.indexBindings(a.files[rel])
 	}
+	a.resolveRequests()
 	for _, rel := range a.fileOrder {
 		a.outs[rel] = a.walkFile(a.files[rel])
 	}
@@ -238,6 +240,9 @@ func (a *analyzer) walkFile(lf *loadedFile) *fileOut {
 				}
 			}
 		}
+	}
+	for _, p := range a.binds.siteReads[lf.rel] {
+		a.emitPair(w, p) // reads through a helper, taken at its calls in this file
 	}
 	return w.out
 }

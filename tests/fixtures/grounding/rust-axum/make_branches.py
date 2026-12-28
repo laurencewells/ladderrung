@@ -922,6 +922,117 @@ async fn unauthenticated_cat_error_has_message() {
     )
 
 
+# Learned cases: each repeats a clash, a miss or a false alarm recorded in a factory run
+# (`learned_from` in oracle.json).
+# They come after every older branch, so the older branches keep their timestamps and commit SHAs.
+
+
+@branch("work/page-size-def", "Changed constant: a page holds 20 rows unless the caller says otherwise, not 100")
+def _page_size_def(root: Path) -> None:
+    _edit(
+        root,
+        "src/common/pagination.rs",
+        "const DEFAULT_LIMIT: u32 = 100;\n",
+        "const DEFAULT_LIMIT: u32 = 20;\n",
+    )
+
+
+@branch("work/error-text-def", "Error text: an unknown route answers 'Resource not found' instead of 'Not found'")
+def _error_text_def(root: Path) -> None:
+    _edit(root, "src/errors.rs", '#[error("Not found")]\n', '#[error("Resource not found")]\n')
+
+
+@branch("work/page-size-use", "Changed constant consumer: expects a page of 100 rows when no limit is given")
+def _page_size_use(root: Path) -> None:
+    _write(
+        root,
+        "tests/default_page.rs",
+        """use axum::extract::FromRequestParts;
+use axum::http::Request;
+use rustapi::common::pagination::Pagination;
+
+#[tokio::test]
+async fn a_page_holds_a_hundred_rows_by_default() {
+    let (mut parts, ()) = Request::builder().uri("/cats").body(()).unwrap().into_parts();
+
+    let pagination = Pagination::from_request_parts(&mut parts, &()).await.unwrap();
+
+    assert_eq!(pagination.limit, 100);
+}
+""",
+    )
+
+
+@branch("work/error-text-use", "Error text consumer: recognises an unknown route by the message 'Not found'")
+def _error_text_use(root: Path) -> None:
+    _write(
+        root,
+        "tests/unknown_route_message.rs",
+        _http_test(
+            "use serde_json::Value;\n",
+            """
+#[tokio::test]
+async fn unknown_route_says_not_found() {
+    let addr = spawn_app().await;
+
+    let response = reqwest::get(format!("http://{addr}/nope")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body: Value = response.json().await.unwrap();
+
+    assert_eq!(body["message"], "Not found");
+}
+""",
+        ),
+    )
+
+
+_HELPER_CALL = """
+async fn get(addr: &str, path: &str) -> reqwest::Response {
+    reqwest::get(format!("http://{addr}{path}")).await.unwrap()
+}
+"""
+
+
+@branch("work/helper-url-use", "Route consumer: calls GET /status through a request helper")
+def _helper_url_use(root: Path) -> None:
+    _write(
+        root,
+        "tests/status_helper.rs",
+        _http_test(
+            "",
+            _HELPER_CALL
+            + """
+#[tokio::test]
+async fn status_answers_through_the_helper() {
+    let addr = spawn_app().await;
+
+    assert_ne!(get(&addr, "/status").await.status(), StatusCode::NOT_FOUND);
+}
+""",
+        ),
+    )
+
+
+@branch("work/helper-url-other", "Control other route: calls GET /v1/cats through a request helper")
+def _helper_url_other(root: Path) -> None:
+    _write(
+        root,
+        "tests/cats_helper.rs",
+        _http_test(
+            "",
+            _HELPER_CALL
+            + """
+#[tokio::test]
+async fn cats_need_a_login_through_the_helper() {
+    let addr = spawn_app().await;
+
+    assert_eq!(get(&addr, "/v1/cats").await.status(), StatusCode::UNAUTHORIZED);
+}
+""",
+        ),
+    )
+
+
 def build_base(upstream: Path, repo_root: Path) -> str:
     """Squash `UPSTREAM_COMMIT` of an upstream checkout into a single LF-normalized commit on `main` of a new repo."""
     if repo_root.exists() and any(repo_root.iterdir()):

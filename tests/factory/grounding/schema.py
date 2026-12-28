@@ -31,12 +31,12 @@ MANDATORY_CATEGORIES: frozenset[str] = frozenset(
 )
 
 GroundTruth = Literal["breaks_merged", "safe_merged"]
-ExpectedOutcome = Literal["hold", "serialize", "clear"]
+ExpectedOutcome = Literal["hold", "serialize", "ask", "clear"]
 PairHoldsMode = Literal["block", "wait"]
 GateDecision = Literal["allow", "block", "defer"]
 
 _ALLOWED_GROUND_TRUTH: frozenset[str] = frozenset({"breaks_merged", "safe_merged"})
-_ALLOWED_OUTCOMES: frozenset[str] = frozenset({"hold", "serialize", "clear"})
+_ALLOWED_OUTCOMES: frozenset[str] = frozenset({"hold", "serialize", "ask", "clear"})
 _ALLOWED_INTERACTION_KINDS: frozenset[str] = frozenset(
     {"text_conflict", "interface", "interface_unconfirmed", "default", "behaviour", "contract", "uncertain"}
 )
@@ -59,6 +59,9 @@ class OracleCase:
     witness_test: str
     left_witness_test: str | None = None
     description: str = ""
+    expected_old: str | None = None  # an `ask` case's old and new value, where both are known
+    expected_new: str | None = None
+    learned_from: str | None = None  # the recorded factory run a case repeats
 
 
 @dataclass(frozen=True)
@@ -292,6 +295,9 @@ def _parse_case(raw: Any, idx: int, branches: Mapping[str, str]) -> OracleCase:
         witness_test=witness_test,
         left_witness_test=left_witness_test,
         description=description,
+        expected_old=_opt_str(raw, "expected_old", ctx, default=None),
+        expected_new=_opt_str(raw, "expected_new", ctx, default=None),
+        learned_from=_opt_str(raw, "learned_from", ctx, default=None),
     )
 
 

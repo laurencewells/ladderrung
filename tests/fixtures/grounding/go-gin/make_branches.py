@@ -733,6 +733,122 @@ func TestArticleUpdateTitleOnlyUsesValidator(t *testing.T) {
     )
 
 
+# Learned cases: each repeats a clash, a miss or a false alarm recorded in a factory run
+# (`learned_from` in oracle.json).
+# They come after every older branch, so the older branches keep their timestamps and commit SHAs.
+
+
+@branch("work/http-page-size-use", "HTTP behaviour consumer: expects GET /api/articles to return 15 of 15 articles")
+def _http_page_size_use(root: Path) -> None:
+    _write(
+        root,
+        "articles/list_page_test.go",
+        """package articles
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+func TestArticleListShowsFifteenArticles(t *testing.T) {
+	asserts := assert.New(t)
+	resetDBWithMock()
+	for i := 0; i < 15; i++ {
+		createArticleWithUser(fmt.Sprintf("Listed %d", i), fmt.Sprintf("listed-%d", i))
+	}
+	r := setupRouter()
+	req, _ := http.NewRequest("GET", "/api/articles", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	asserts.Equal(http.StatusOK, w.Code)
+	var resp struct {
+		Articles []ArticleListResponse `json:"articles"`
+	}
+	asserts.NoError(json.Unmarshal(w.Body.Bytes(), &resp))
+	asserts.Len(resp.Articles, 15)
+}
+""",
+    )
+
+
+_REQUEST_HELPER_TEST = """package articles
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+func %(name)s(t *testing.T) {
+	asserts := assert.New(t)
+	r := setupRouter()
+	do := func(method, url string) *httptest.ResponseRecorder {
+		req, _ := http.NewRequest(method, url, nil)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w
+	}
+	asserts.Equal(http.StatusOK, do("GET", "%(url)s").Code)
+}
+"""
+
+
+@branch("work/helper-url-use", "Route consumer: calls GET /api/tags through a request helper")
+def _helper_url_use(root: Path) -> None:
+    _write(
+        root,
+        "articles/tags_helper_test.go",
+        _REQUEST_HELPER_TEST % {"name": "TestTagsAnswerThroughHelper", "url": "/api/tags"},
+    )
+
+
+@branch("work/helper-url-other", "Control other route: calls GET /api/articles through a request helper")
+def _helper_url_other(root: Path) -> None:
+    _write(
+        root,
+        "articles/articles_helper_test.go",
+        _REQUEST_HELPER_TEST % {"name": "TestArticlesAnswerThroughHelper", "url": "/api/articles"},
+    )
+
+
+@branch("work/register-use", "Control route registration: a test calls ArticlesRegister to build its own router")
+def _register_use(root: Path) -> None:
+    _write(
+        root,
+        "articles/register_test.go",
+        """package articles
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+	"github.com/gothinkster/golang-gin-realworld-example-app/users"
+	"github.com/stretchr/testify/assert"
+)
+
+func TestFeedNeedsALogin(t *testing.T) {
+	r := gin.New()
+	group := r.Group("/api/articles")
+	group.Use(users.AuthMiddleware(true))
+	ArticlesRegister(group)
+	req, _ := http.NewRequest("GET", "/api/articles/feed", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+}
+""",
+    )
+
+
 def build_branches(repo_root: Path) -> dict[str, str]:
     base = _git(repo_root, "rev-parse", "main")
     if base != EXPECTED_BASE_SHA:

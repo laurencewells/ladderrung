@@ -1974,3 +1974,290 @@ def test_route_evidence_outside_envelope_files_defines_no_envelope_keys(
             ("missing",),
         }
     assert _git_cmd(root, "status", "--porcelain", "--ignored") == ""
+
+
+# --- Route reads through a chain of test helpers (2026-12-21 Rust factory trial) ----------------------------------
+# Workers' test files wrap the request builder in two or more helpers (`get(app, uri)` -> `send(app, GET, uri)`). One
+# hop was read; the second made every such file a `dynamic_route_read`, which met every route change: 13 of 45 gate
+# calls were `incomplete` for that alone. The path is a literal at the test's own call: read it there.
+
+
+def _helper_chain_client(path: str, hops: int) -> str:
+    """A test module whose request reaches `Request::builder()` through `hops` helpers; the path is a literal."""
+    lines = [
+        "#[cfg(test)]",
+        "mod tests {",
+        "    use axum::body::Body;",
+        "    use axum::http::{Method, Request, StatusCode};",
+        "    use axum::Router;",
+        "    use tower::ServiceExt;",
+        "",
+        "    use crate::app::create_app;",
+        "",
+        "    async fn h1(app: Router, method: Method, uri: &str) -> StatusCode {",
+        "        let request = Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();",
+        "        app.oneshot(request).await.unwrap().status()",
+        "    }",
+    ]
+    for k in range(2, hops + 1):
+        call = f"h{k - 1}(app, Method::GET, uri)" if k == 2 else f"h{k - 1}(app, uri)"
+        lines += ["", f"    async fn h{k}(app: Router, uri: &str) -> StatusCode {{", f"        {call}.await", "    }"]
+    top = f'h{hops}(create_app(), Method::GET, "{path}")' if hops == 1 else f'h{hops}(create_app(), "{path}")'
+    lines += ["", "    #[tokio::test]", "    async fn serves() {", f"        assert_eq!({top}.await, StatusCode::OK);",
+              "    }", "}", ""]
+    return "\n".join(lines)
+
+
+def test_a_route_read_through_a_chain_of_test_helpers_is_read_at_the_test_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RUNG_CACHE_DIR", str(tmp_path / "cache"))
+    root, base = _init_repo(tmp_path, _BASE_FILES)
+    _branch(root, base, "work/a", {"src/routes/status.rs": _STATUS_RS.replace('.route("/status",',
+                                                                            '.route("/status/health",')}, 1_700_000_100)
+    _branch(root, base, "work/b2", {"src/client_b.rs": _helper_chain_client("/status", 2)}, 1_700_000_200)
+    _branch(root, base, "work/b4", {"src/client_c.rs": _helper_chain_client("/status", 4)}, 1_700_000_300)
+    _branch(root, base, "work/ctl", {"src/client_d.rs": _helper_chain_client("/v1/cats", 3)}, 1_700_000_400)
+    _branch(root, base, "work/deep", {"src/unrelated.rs": _helper_chain_client("/status", 5)}, 1_700_000_500)
+
+    plan = _plan(root, ["work/a", "work/b2", "work/b4", "work/ctl", "work/deep"])
+    for reader in ("work/b2", "work/b4"):
+        ixs = _pair(plan, "work/a", reader)
+        # the read is precise: GET /status, which a removed (a certain contract meeting, as for a direct request)
+        assert any(ix.kind == "contract" and "GET/status" in ix.target for ix in ixs), (reader, ixs)
+        assert not any("dynamic_route_read" in ix.detail for ix in ixs), (reader, ixs)
+    # control: the same chain reading a route nobody changed meets nothing (it was `dynamic_route_read` noise)
+    assert _pair(plan, "work/a", "work/ctl") == []
+    # past the hop limit the path is not followed: still a scoped uncertainty, never silent
+    deep = _pair(plan, "work/a", "work/deep")
+    assert deep and all(ix.kind == "uncertain" for ix in deep), deep
+    assert any("dynamic_route_read" in ix.detail for ix in deep), deep
+
+
+_CHAIN_HEAD = (
+    "#[cfg(test)]\n"
+    "mod tests {\n"
+    "    use axum::body::Body;\n"
+    "    use axum::http::{Method, Request, StatusCode};\n"
+    "    use axum::Router;\n"
+    "    use tower::ServiceExt;\n"
+    "\n"
+    "    use crate::app::create_app;\n"
+    "\n"
+    "    async fn send(app: Router, method: Method, uri: &str) -> StatusCode {\n"
+    "        let request = Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();\n"
+    "        app.oneshot(request).await.unwrap().status()\n"
+    "    }\n"
+    "\n"
+    "    async fn get_h(app: Router, uri: &str) -> StatusCode {\n"
+    "        send(app, Method::GET, uri).await\n"
+    "    }\n"
+)
+
+
+def _chain_reader(body: str) -> str:
+    return _CHAIN_HEAD + body + "}\n"
+
+
+def test_a_helper_chain_never_reads_a_wrong_route_and_never_drops_an_unread_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review of the helper-chain reader (2026-12-21): what it can't follow exactly stays a scoped uncertainty."""
+    monkeypatch.setenv("RUNG_CACHE_DIR", str(tmp_path / "cache"))
+    extra = ("client_e", "client_f", "client_g", "client_h")
+    files = {**_BASE_FILES, "src/lib.rs": _LIB_RS + "".join(f"pub mod {m};\n" for m in extra),
+             **{f"src/{m}.rs": "" for m in extra}}
+    root, base = _init_repo(tmp_path, files)
+    _branch(root, base, "work/a", {"src/routes/status.rs": _STATUS_RS.replace('.route("/status",',
+                                                                            '.route("/status/health",')}, 1_700_000_100)
+    readers = {
+        # a loop variable shadows the path parameter: the request is GET /nothing-here, never the caller's /status
+        "work/shadow": ("src/client_b.rs",
+                        "    async fn all(app: Router, uri: &str) {\n"
+                        "        for uri in [\"/nothing-here\"] {\n"
+                        "            get_h(app.clone(), uri).await;\n"
+                        "        }\n"
+                        "    }\n"
+                        "    #[tokio::test]\n"
+                        "    async fn t() {\n"
+                        "        all(create_app(), \"/status\").await;\n"
+                        "    }\n"),
+        # a wrapper with two differently shaped calls: the second one is not dropped
+        "work/two": ("src/client_c.rs",
+                     "    async fn check(app: Router, a: &str, b: &str) {\n"
+                     "        get_h(app.clone(), a).await;\n"
+                     "        get_h(app, b).await;\n"
+                     "    }\n"
+                     "    #[tokio::test]\n"
+                     "    async fn t() {\n"
+                     "        check(create_app(), \"/v1/cats\", \"/status\").await;\n"
+                     "    }\n"),
+        # a helper used only as a value: no call is resolved, so it stays an uncertainty
+        "work/value": ("src/client_d.rs",
+                       "    #[tokio::test]\n"
+                       "    async fn t() {\n"
+                       "        let f = get_h;\n"
+                       "        f(create_app(), \"/status\").await;\n"
+                       "    }\n"),
+        # the method passed through two hops: POST /status meets nothing (only GET /status is served and moved)
+        "work/post": ("src/unrelated.rs",
+                      "    async fn m1(app: Router, method: Method, uri: &str) -> StatusCode {\n"
+                      "        send(app, method, uri).await\n"
+                      "    }\n"
+                      "    async fn m2(app: Router, method: Method, uri: &str) -> StatusCode {\n"
+                      "        m1(app, method, uri).await\n"
+                      "    }\n"
+                      "    #[tokio::test]\n"
+                      "    async fn t() {\n"
+                      "        m2(create_app(), Method::POST, \"/status\").await;\n"
+                      "    }\n"),
+        # a `let` in an inner block is gone after it: the request is GET /v1/cats, never the block's /status
+        "work/block": ("src/client_f.rs",
+                       "    async fn chk(app: Router, uri: &str) -> StatusCode {\n"
+                       "        {\n"
+                       "            let uri = \"/status\";\n"
+                       "            assert!(!uri.is_empty());\n"
+                       "        }\n"
+                       "        get_h(app, uri).await\n"
+                       "    }\n"
+                       "    #[tokio::test]\n"
+                       "    async fn t() {\n"
+                       "        chk(create_app(), \"/v1/cats\").await;\n"
+                       "    }\n"),
+        # a helper both called and used as a value: the value use is not dropped
+        "work/both": ("src/client_g.rs",
+                      "    #[tokio::test]\n"
+                      "    async fn t() {\n"
+                      "        get_h(create_app(), \"/v1/cats\").await;\n"
+                      "        let f = get_h;\n"
+                      "        f(create_app(), \"/status\").await;\n"
+                      "    }\n"),
+        # a struct pattern's shorthand field rebinds the parameter: the request is GET /nothing-here
+        "work/destructure": ("src/client_h.rs",
+                             "    struct P<'a> {\n"
+                             "        uri: &'a str,\n"
+                             "    }\n"
+                             "    async fn chk(app: Router, uri: &str) -> StatusCode {\n"
+                             "        assert!(!uri.is_empty());\n"
+                             "        let P { uri } = P { uri: \"/nothing-here\" };\n"
+                             "        get_h(app, uri).await\n"
+                             "    }\n"
+                             "    #[tokio::test]\n"
+                             "    async fn t() {\n"
+                             "        chk(create_app(), \"/status\").await;\n"
+                             "    }\n"),
+        "work/get": ("src/client_e.rs",
+                     "    async fn m1(app: Router, method: Method, uri: &str) -> StatusCode {\n"
+                     "        send(app, method, uri).await\n"
+                     "    }\n"
+                     "    async fn m2(app: Router, method: Method, uri: &str) -> StatusCode {\n"
+                     "        m1(app, method, uri).await\n"
+                     "    }\n"
+                     "    #[tokio::test]\n"
+                     "    async fn t() {\n"
+                     "        m2(create_app(), Method::GET, \"/status\").await;\n"
+                     "    }\n"),
+    }
+    for i, (name, (rel, body)) in enumerate(readers.items()):
+        _branch(root, base, name, {rel: _chain_reader(body)}, 1_700_000_200 + i)
+    plan = _plan(root, ["work/a", *readers])
+
+    def kinds(reader: str) -> set[str]:
+        return {ix.kind for ix in _pair(plan, "work/a", reader)}
+
+    for reader in ("work/shadow", "work/two", "work/value", "work/both"):
+        ixs = _pair(plan, "work/a", reader)
+        assert ixs and kinds(reader) == {"uncertain"}, (reader, ixs)  # loud, and never a hold
+        assert any("dynamic_route_read" in ix.detail for ix in ixs), (reader, ixs)
+    assert _pair(plan, "work/a", "work/post") == []
+    for reader in ("work/block", "work/destructure"):
+        assert not _hard(_pair(plan, "work/a", reader)), (reader, _pair(plan, "work/a", reader))
+    assert any(ix.kind == "contract" and "GET/status" in ix.target for ix in _pair(plan, "work/a", "work/get"))
+
+
+def test_a_helper_used_as_a_value_is_never_dropped_whatever_else_shares_its_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Third review (2026-12-21): a local that shares the helper's name hides only the uses in its own scope."""
+    monkeypatch.setenv("RUNG_CACHE_DIR", str(tmp_path / "cache"))
+    root, base = _init_repo(tmp_path, _BASE_FILES)
+    _branch(root, base, "work/a", {"src/routes/status.rs": _STATUS_RS.replace('.route("/status",',
+                                                                            '.route("/status/health",')}, 1_700_000_100)
+    readers = {
+        # a binding of the same name in an inner block, then the fn value after it
+        "work/inner": ("src/client_b.rs",
+                       "    #[tokio::test]\n"
+                       "    async fn t() {\n"
+                       "        if std::env::var(\"FLAG\").is_ok() {\n"
+                       "            let get_h = 1;\n"
+                       "            assert_eq!(get_h, 1);\n"
+                       "        }\n"
+                       "        let f = get_h;\n"
+                       "        f(create_app(), \"/status\").await;\n"
+                       "    }\n"),
+        # `let get_h = get_h;`: the right-hand side is the fn
+        "work/rebind": ("src/client_c.rs",
+                        "    #[tokio::test]\n"
+                        "    async fn t() {\n"
+                        "        let get_h = get_h;\n"
+                        "        get_h(create_app(), \"/status\").await;\n"
+                        "    }\n"),
+        # a nested fn binds the name; the outer fn uses the helper as a value
+        "work/nested": ("src/client_d.rs",
+                        "    #[tokio::test]\n"
+                        "    async fn t() {\n"
+                        "        fn inner() -> i32 {\n"
+                        "            let get_h = 1;\n"
+                        "            get_h\n"
+                        "        }\n"
+                        "        assert_eq!(inner(), 1);\n"
+                        "        let f = get_h;\n"
+                        "        f(create_app(), \"/status\").await;\n"
+                        "    }\n"),
+        # a module sharing the helper's name in a match pattern binds nothing: the arm's use is the fn
+        "work/modpath": ("src/client_b.rs",
+                         "    mod get_h {\n"
+                         "        pub enum Kind {\n"
+                         "            A,\n"
+                         "        }\n"
+                         "    }\n"
+                         "    #[tokio::test]\n"
+                         "    async fn t() {\n"
+                         "        match get_h::Kind::A {\n"
+                         "            get_h::Kind::A => {\n"
+                         "                let f = get_h;\n"
+                         "                f(create_app(), \"/status\").await;\n"
+                         "            }\n"
+                         "        }\n"
+                         "    }\n"),
+        # a match guard is an expression, not a binding: neither a call in it nor a use after it is hidden
+        "work/guard": ("src/client_c.rs",
+                       "    #[tokio::test]\n"
+                       "    async fn t() {\n"
+                       "        match Some(1u8) {\n"
+                       "            Some(_x) if get_h(create_app(), \"/v1/cats\").await == StatusCode::OK => {\n"
+                       "                let f = get_h;\n"
+                       "                f(create_app(), \"/status\").await;\n"
+                       "            }\n"
+                       "            _ => {}\n"
+                       "        }\n"
+                       "    }\n"),
+        # a value use through an import alias
+        "work/alias": ("src/unrelated.rs",
+                       "    use self::get_h as fetch;\n"
+                       "    #[tokio::test]\n"
+                       "    async fn t() {\n"
+                       "        let f = fetch;\n"
+                       "        f(create_app(), \"/status\").await;\n"
+                       "    }\n"),
+    }
+    for i, (name, (rel, body)) in enumerate(readers.items()):
+        _branch(root, base, name, {rel: _chain_reader(body)}, 1_700_000_200 + i)
+    plan = _plan(root, ["work/a", *readers])
+    for reader in readers:
+        ixs = _pair(plan, "work/a", reader)
+        assert ixs and {ix.kind for ix in ixs} <= {"uncertain", "contract"}, (reader, ixs)
+        assert any("dynamic_route_read" in ix.detail for ix in ixs), (reader, ixs)

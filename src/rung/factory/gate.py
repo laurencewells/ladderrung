@@ -8,6 +8,11 @@ keeps a retry in its place. The decision:
   text conflicts, all with earlier unlanded tasks, is a `defer` on them instead, in either `pair_holds` mode;
 - the candidate meets an earlier unlanded task that the plan held instead (the candidate's head is the older
   commit): `defer`, waiting for those PR numbers, so the earlier lands first;
+- the candidate relies on a value main changed, or changes one main's new code relies on: `allow`, with a note that
+  says how each value changed (policy, 2026-12-23: a changed value stops nothing by default). With
+  `value_changes="ask"` it is `ask`, with one question per changed value: the factory gates the same commit again with
+  the ids its agent accepts, or a new commit. With `"strict"` it is a `block` when both values are known. `"off"`
+  doesn't look at values;
 - otherwise `allow` (with a note when it goes to serialized verification).
 Any decision's note also carries the adapter's warnings, such as Rust files skipped without rust-analyzer; with a
 warning, an `allow` is `incomplete`, never `clear`, since the skipped files were not compared.
@@ -43,8 +48,9 @@ from typing import Any, Literal
 from rung.factory.adapters.registry import CompositeAdapter
 from rung.factory.cache import GraphCache, default_cache_dir
 from rung.factory.git_ops import git_environment
-from rung.factory.ir import Interaction, Span, WavePlan
-from rung.factory.planner import PROVEN_KINDS, SERIALIZED_KINDS, build_plan
+from rung.factory.ir import Interaction, Question, Span, WavePlan
+from rung.factory.meetings import question, short_name
+from rung.factory.planner import PROVEN_KINDS, SERIALIZED_KINDS, ValueMode, build_plan
 
 GATE_STATE_VERSION = "gate-order/1"
 REBUILD = ("Rebuild this task on the current main (rebase or merge main into your branch), adapt your change to "
@@ -62,8 +68,8 @@ NOT_WAITING = frozenset({"done", "integrated", "merged", "running", "failed", "b
 class GateRequestError(ValueError):
     """The factory's gate request is malformed: the factory must fix its call, an agent's retry cannot."""
 
-Decision = Literal["allow", "block", "defer"]
-Status = Literal["clear", "incomplete", "collision", "not_compared"]
+Decision = Literal["allow", "block", "defer", "ask"]
+Status = Literal["clear", "incomplete", "collision", "not_compared", "value_changed"]
 
 
 @dataclass(frozen=True)
@@ -81,6 +87,7 @@ class GateRequest:
     attempt: int = 1
     peers: tuple[GatePeer, ...] = ()
     max_attempts: int = 2
+    accepted: tuple[str, ...] = ()  # ids of questions the task's agent answered with "that's fine"
 
 
 @dataclass(frozen=True)
@@ -95,6 +102,7 @@ class GateAnswer:
     note: str | None = None
     plan_hash: str | None = None
     earlier: tuple[int, ...] = field(default=())
+    questions: tuple[Question, ...] = ()
     held_by: tuple[str, ...] = ()  # a hold's blockers: "main", or "PR N" for an earlier unlanded task
 
 
@@ -108,7 +116,11 @@ def _check_peers(peers: Sequence[GatePeer]) -> None:
 
 
 def request_from_json(raw: Mapping[str, Any]) -> GateRequest:
-    """The typed request from its JSON form (`main_ref`, `candidate {id, ref, attempt}`, `peers`, `max_attempts`)."""
+    """The typed request from its JSON form (`main_ref`, `candidate {id, ref, attempt}`, `peers`, `max_attempts`,
+    `accepted`)."""
+    accepted = raw.get("accepted") if isinstance(raw, Mapping) else None
+    if accepted is not None and not (isinstance(accepted, list) and all(isinstance(i, str) for i in accepted)):
+        raise GateRequestError("accepted must be a list of question ids (strings)")
     try:
         cand = raw["candidate"]
         peers = tuple(
@@ -118,7 +130,8 @@ def request_from_json(raw: Mapping[str, Any]) -> GateRequest:
         )
         request = GateRequest(main_ref=str(raw["main_ref"]), candidate_id=str(cand["id"]),
                               candidate_ref=str(cand["ref"]), attempt=int(cand.get("attempt") or 1), peers=peers,
-                              max_attempts=int(raw.get("max_attempts") or 2))
+                              max_attempts=int(raw.get("max_attempts") or 2),
+                              accepted=tuple(accepted or ()))
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise GateRequestError(f"malformed request ({type(exc).__name__}: {str(exc)[:200]}): it needs main_ref, "
                                "candidate {id, ref[, attempt]} and optional peers [{id, ref, status}]") from exc
@@ -126,11 +139,21 @@ def request_from_json(raw: Mapping[str, Any]) -> GateRequest:
     return request
 
 
+def _question_to_json(q: Question) -> dict[str, Any]:
+    c = q.change
+    return {"id": q.id, "text": q.text, "old": c.old, "new": c.new,
+            "changed_by": "main" if c.changed_by == "main" else "your branch",
+            "changed_at": f"{c.changed_at.file}:{c.changed_at.line}", "used_at": f"{c.used_at.file}:{c.used_at.line}",
+            "path": [short_name(s) for s in c.path]}
+
+
 def answer_to_json(answer: GateAnswer) -> dict[str, Any]:
     out: dict[str, Any] = {"decision": answer.decision, "status": answer.status, "pr": answer.pr}
     if answer.decision == "defer":
         out.update(wait_for=list(answer.wait_for), retry_after_s=answer.retry_after_s,
                    recheck_after_s=answer.recheck_after_s)
+    if answer.questions:
+        out["questions"] = [_question_to_json(q) for q in answer.questions]
     if answer.held_by:
         out["held_by"] = list(answer.held_by)
     for key in ("reason", "note", "plan_hash"):
@@ -314,8 +337,8 @@ def _earlier_unlanded(state: dict[str, Any], me: str, attempt: int, peers: Mappi
                 continue  # landed, or not waiting to land
             out.append({"id": tid, "pr": t["pr"], "ref": peer.ref})
             continue
-        if t.get("attempt", 1) >= max_attempts or not t.get("ref"):
-            continue  # failed for good, or never had a head
+        if (t.get("attempt", 1) >= max_attempts and t.get("decision") != "ask") or not t.get("ref"):
+            continue  # failed for good, or never had a head (a question uses up no attempt, so an asked task stays)
         if t["pr"] in mine.get("deferred_on", {}).get(str(attempt), []):
             continue  # gated again while it is still absent: the factory has settled it
         out.append({"id": tid, "pr": t["pr"], "ref": t["ref"]})
@@ -341,11 +364,24 @@ def _plain_names(text: str) -> str:
 def _hold_text(plan: WavePlan, branch: str) -> str:
     lines = []
     tickets = [t for t in plan.repair_tickets if t.ref == branch]
+    proof: list[str] = []
     for t in tickets:
         for ix in t.interactions:
             mine, theirs = (ix.right_spans, ix.left_spans) if ix.right == branch else (ix.left_spans, ix.right_spans)
             other = ix.left if ix.right == branch else ix.right
             who = "main (work merged since your branch started)" if other == "main" else other
+            if ix.value is not None:
+                at = ix.value.changed_at
+                lines.append(f"- changed value: {question(ix.value, 'main', branch).text} Changed at "
+                             f"{at.file}:{at.line}.")
+                continue
+            if ix.kind in PROVEN_KINDS:
+                proof.append(ix.kind)
+            if ix.kind == "text_conflict":
+                # git refused the merge: name who it conflicts with and the files (the target is a branch name, often
+                # this task's own snapshot branch, and git gives no line spans)
+                lines.append(f"- text conflict with {who} in {ix.detail}.")
+                continue
             # only proof is a collision; a meeting the check could not prove is named, and verified on its own
             what = f"{ix.kind} collision" if ix.kind in PROVEN_KINDS else f"also meets ({ix.kind}, not proof)"
             lines.append(f"- {what} on {ix.target}: {ix.detail}. Your side: {_spans(mine)}. "
@@ -354,9 +390,16 @@ def _hold_text(plan: WavePlan, branch: str) -> str:
             lines.append(f"- diagnostics: {t.diagnostics[:1500]}")
     body = "\n".join(lines) or "- (the check named no collision detail)"
     target = tickets[0].base_sha if tickets else plan.base_sha
-    return ("This task's merge was held before merging. A semantic merge check compared your branch with what main "
-            "gained since your branch started. Git merges them cleanly, but they disagree:\n"
-            f"{body}\nRebase target: {target}. {REBUILD}")
+    # Who the hold is against, said the same way in every intro: main, or earlier work the plan lands first.
+    against_main = all(b == "main" for t in tickets for b in t.blocked_by)
+    where = "what main gained since your branch started" if against_main else "earlier work that lands before it"
+    if proof and all(k == "text_conflict" for k in proof):
+        head = f"Git can't merge your branch with {where}:"
+    elif "text_conflict" in proof:
+        head = f"A semantic merge check compared your branch with {where}, and git can't merge them cleanly either:"
+    else:
+        head = f"A semantic merge check compared your branch with {where}. Git merges them cleanly, but they disagree:"
+    return f"This task's merge was held before merging. {head}\n{body}\nRebase target: {target}. {REBUILD}"
 
 
 def _serialized_note(plan: WavePlan, branch: str) -> str:
@@ -364,8 +407,13 @@ def _serialized_note(plan: WavePlan, branch: str) -> str:
     for ix in plan.interactions:
         if ix.kind not in SERIALIZED_KINDS or branch not in (ix.left, ix.right):
             continue
-        if ix.path:
+        if ix.kind == "value":
+            parts.append(f"{' -> '.join(ix.path)} ({ix.detail})")
+        elif ix.path:
             parts.append(" -> ".join(ix.path))
+        elif ix.kind == "behaviour" and ix.target.startswith("route:"):
+            # a route one side answers differently, read by the other: the detail says what changed and who reads it
+            parts.append(f"{ix.target} ({ix.detail})")
         elif ix.kind == "behaviour":
             # a changed body met by a direct call: name the function, who changed it and where it is called
             other = ix.left if ix.right == branch else ix.right
@@ -382,10 +430,11 @@ def _serialized_note(plan: WavePlan, branch: str) -> str:
             parts.append(f"{ix.target} (its body changed, met with {other}; called at {_spans(call_spans)})")
         else:
             parts.append(f"{ix.target} ({ix.detail})")
+    values = "".join(f"{q.text} " for q in plan.value_notes if q.ref == branch)
     where = "; ".join(parts[:8]) or "a meeting with other work the check could not name (for example a text " \
         "conflict among the branches it batched together)"
     return _plain_names("A semantic merge check could not prove this change safe with what main or earlier work "
-                        "gained; CI verifies it on its own. Where: " + where)[:REASON_BUDGET]
+                        "gained; CI verifies it on its own. " + values + "Where: " + where)[:REASON_BUDGET]
 
 
 def _meetings(plan: WavePlan, branch: str, earlier: Mapping[str, int]) -> dict[int, list[Interaction]]:
@@ -411,6 +460,7 @@ def run_gate(
     defer_s: int = 30,
     pending_cap_s: int = 1200,
     pair_holds: Literal["block", "wait"] = "block",
+    value_changes: ValueMode = "note",
 ) -> GateAnswer:
     """Decide one merge attempt (see the module docstring). Raises on a plumbing failure; callers fail closed.
 
@@ -431,6 +481,8 @@ def run_gate(
         if "pr" not in me:
             me["pr"] = state["next"]
             state["next"] += 1
+        if request.accepted:
+            me["accepted"] = sorted({*me.get("accepted", []), *request.accepted})
         peers = {p.id: p for p in request.peers}
         for tid, peer in peers.items():
             if tid in state["tasks"] and peer.ref:
@@ -454,7 +506,8 @@ def run_gate(
                 _git(snap, "update-ref", f"refs/heads/{name}", e["ref"])
             with CompositeAdapter(snap, ts_lib=ts_lib, pyright_bin=pyright_bin, go_bin=go_bin) as adapter:
                 plan = build_plan(snap, base="main", pattern="cand/*", adapter=adapter,
-                                  cache=cache if cache is not None else GraphCache())
+                                  cache=cache if cache is not None else GraphCache(), value_changes=value_changes,
+                                  value_refs={branch}, accepted=frozenset(me.get("accepted", [])))
                 warnings = tuple(getattr(adapter, "warnings", ()))
         finally:
             with contextlib.suppress(OSError):
@@ -498,6 +551,9 @@ def run_gate(
                 answer = GateAnswer(decision="defer", status="not_compared", pr=pr, wait_for=waits,
                                     retry_after_s=defer_s, recheck_after_s=pending_cap_s,
                                     reason="Waiting for earlier work this branch meets to land first.",
+                                    plan_hash=plan.plan_hash)
+            elif plan.questions:
+                answer = GateAnswer(decision="ask", status="value_changed", pr=pr, questions=plan.questions,
                                     plan_hash=plan.plan_hash)
             else:
                 wave = next((w for w in plan.waves if branch in w.refs), None)

@@ -37,7 +37,7 @@ from rung.factory.ir import (
     Uncertainty,
 )
 
-_RUST_FACTS_REV: str = "rs-facts-9"
+_RUST_FACTS_REV: str = "rs-facts-10"
 
 _IGNORED_DIRS: frozenset[str] = frozenset({".git", "node_modules", ".venv", "venv"})
 _CONFIG_FILENAMES: frozenset[str] = frozenset(
@@ -2940,7 +2940,10 @@ class RustAdapter:
         parsed_files: Mapping[str, _ParsedRustFile],
         query_files: Sequence[str],
     ) -> dict[str, list[_RawTargets]]:
-        """One batched `textDocument/definition` round over every query site of `query_files`, split per file."""
+        """One batched `textDocument/definition` round over every query site of `query_files`, split per file.
+
+        rust-analyzer also answers with nothing while it isn't ready. A call that must mean a function of its own module
+        shows that: those are asked again, and if one is answered now, so is everything else."""
         queries: list[tuple[str, int, int]] = []
         owners: list[str] = []
         for rel in query_files:
@@ -2948,6 +2951,9 @@ class RustAdapter:
                 queries.append((rel, site.pos0[0], site.pos0[1]))
                 owners.append(rel)
         answers = session.definitions_many(queries) if queries else []
+        silent = _unanswered_calls(parsed_files, {q: bool(a) for q, a in zip(queries, answers, strict=True)})
+        if silent and any(session.definitions_many(sorted(silent))):
+            answers = session.definitions_many(queries)
         out: dict[str, list[_RawTargets]] = {rel: [] for rel in query_files}
         for rel, targets in zip(owners, answers, strict=True):
             out[rel].append(targets)
@@ -3047,8 +3053,16 @@ class RustAdapter:
         # Axum route and Serde wire contracts over the whole crate; static route registrations leave body hashes.
         from rung.factory.adapters.rust_contracts import extract_rust_contracts
 
+        unanswered = _unanswered_calls(
+            parsed_files,
+            {
+                (rel, *site.pos0): bool(targets)
+                for rel in parsed_files
+                for site, targets in zip(parsed_files[rel].query_sites, defs_by_file[rel], strict=True)
+            },
+        )
         contracts_by_file, contract_uncertainties_by_file, static_route_stmt_spans = extract_rust_contracts(
-            parsed_files, resolved_pos_map
+            parsed_files, resolved_pos_map, unanswered
         )
 
         # Group site indices by file.
@@ -3073,6 +3087,19 @@ class RustAdapter:
                     parsed_files,
                     prefer_field=(site.kind == "shorthand_field"),
                 )
+
+                silent_fn = unanswered.get((rel, *site.pos0)) if site.kind == "call" else None
+                if silent_fn is not None:
+                    uncertainties.append(
+                        Uncertainty(
+                            id=_unc_id(rel, str(site.span.line), str(site.span.col), "unanswered_call", silent_fn),
+                            scope_file=rel,
+                            scope_symbol=silent_fn,
+                            kind="unanswered_call",
+                            detail=site.detail,
+                            span=site.span,
+                        )
+                    )
 
                 if site.kind == "match_arm_variant":
                     match_arms.setdefault(site.match_group, []).append((target_id, site))
@@ -3607,6 +3634,21 @@ def _pos0_to_byte(pf: _ParsedRustFile, line0: int, col16: int) -> int | None:
         char_idx += 1
     byte_in_line = len(raw_line[:char_idx].encode("utf-8"))
     return offset + byte_in_line
+
+
+def _unanswered_calls(
+    parsed_files: Mapping[str, _ParsedRustFile], answered: Mapping[tuple[str, int, int], bool]
+) -> dict[tuple[str, int, int], str]:
+    """Each plain call that must mean a function of its own module but got no answer -> that function."""
+    from rung.factory.adapters.rust_contracts import same_module_fn
+
+    out: dict[tuple[str, int, int], str] = {}
+    for (rel, line0, col16), has_answer in answered.items():
+        if not has_answer:
+            fn_id = same_module_fn(parsed_files[rel], (line0, col16))
+            if fn_id is not None:
+                out[(rel, line0, col16)] = fn_id
+    return out
 
 
 def _map_targets_to_symbol(

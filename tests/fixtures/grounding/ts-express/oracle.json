@@ -24,7 +24,15 @@
     "work/explicit-arg": "Control explicit arg: calls ServiceResponse.failure with explicit StatusCodes.BAD_REQUEST",
     "work/additive-use": "Control additive optional: reads existing ServiceResponse fields without touching traceId",
     "work/sibling-route-use": "Control sibling route consumer: supertest calls existing GET /users/1 endpoint",
-    "work/unrelated": "Control unrelated: adds formatUserBadge helper and unit test in common/utils"
+    "work/unrelated": "Control unrelated: adds formatUserBadge helper and unit test in common/utils",
+    "work/module-move-def": "Moved module: common/utils/commonValidation.ts becomes common/validation/rules.ts, importer updated",
+    "work/error-text-def": "Error text: an unknown user is reported as 'No user has this ID' instead of 'User not found'",
+    "work/http-order-def": "Behaviour over HTTP: GET /users lists the newest user first",
+    "work/same-value-def": "Control same value: ServiceResponse.success's default status moves into a named constant",
+    "work/module-move-use": "Moved module consumer: new code imports commonValidations from its old path",
+    "work/error-text-use": "Error text consumer: recognises an unknown user by the message 'User not found'",
+    "work/http-order-use": "HTTP behaviour consumer: expects GET /users to list Alice, the oldest user, first",
+    "work/same-value-use": "Control same value consumer: relies on ServiceResponse.success answering 200"
   },
   "cases": [
     {
@@ -33,13 +41,15 @@
       "left": "work/default-def",
       "right": "work/default-use",
       "ground_truth": "breaks_merged",
-      "expected_outcome": "serialize",
-      "expected_kind": "default",
+      "expected_outcome": "ask",
+      "expected_kind": "",
       "expected_target_substring": "ServiceResponse.failure",
       "unrelated_branch": null,
       "witness_test": "src/common/__tests__/validationFailure.test.ts",
       "left_witness_test": "src/common/__tests__/serviceResponseDefault.test.ts",
-      "description": "ServiceResponse.failure default statusCode changes from BAD_REQUEST (400) to UNPROCESSABLE_ENTITY (422) while buildValidationFailure omits statusCode expecting 400"
+      "description": "ServiceResponse.failure default statusCode changes from BAD_REQUEST (400) to UNPROCESSABLE_ENTITY (422) while buildValidationFailure omits statusCode expecting 400",
+      "expected_old": "StatusCodes.BAD_REQUEST",
+      "expected_new": "StatusCodes.UNPROCESSABLE_ENTITY"
     },
     {
       "id": "interface_break",
@@ -103,13 +113,13 @@
       "left": "work/behav-def",
       "right": "work/behav-use",
       "ground_truth": "breaks_merged",
-      "expected_outcome": "serialize",
-      "expected_kind": "behaviour",
+      "expected_outcome": "ask",
+      "expected_kind": "",
       "expected_target_substring": "UserRepository.findByIdAsync",
       "unrelated_branch": null,
       "witness_test": "src/api/user/__tests__/userLookup.test.ts",
       "left_witness_test": "src/api/user/__tests__/userRepositoryNormalize.test.ts",
-      "description": "UserRepository.findByIdAsync lowercases returned user.email while getRawUserEmail directly calls findByIdAsync(2) expecting Robert@example.com Serialized, not held: a changed function body met by a new direct call is not proof (policy (b), 2026-12-17)."
+      "description": "UserRepository.findByIdAsync lowercases returned user.email while getRawUserEmail directly calls findByIdAsync(2) expecting Robert@example.com"
     },
     {
       "id": "behaviour_indirect",
@@ -117,8 +127,8 @@
       "left": "work/behav-def",
       "right": "work/indirect-use",
       "ground_truth": "breaks_merged",
-      "expected_outcome": "serialize",
-      "expected_kind": "uncertain",
+      "expected_outcome": "ask",
+      "expected_kind": "",
       "expected_target_substring": "UserRepository.findByIdAsync",
       "unrelated_branch": null,
       "witness_test": "src/api/user/__tests__/userContact.test.ts",
@@ -194,6 +204,62 @@
       "witness_test": "src/common/__tests__/formatLabel.test.ts",
       "left_witness_test": "src/api/user/__tests__/userRepositoryNormalize.test.ts",
       "description": "Disjoint formatUserBadge helper and test in common/utils have no semantic interaction with UserRepository edit"
+    },
+    {
+      "id": "moved_module",
+      "category": "moved_module",
+      "left": "work/module-move-def",
+      "right": "work/module-move-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "hold",
+      "expected_kind": "interface",
+      "expected_target_substring": "ommonValidation",
+      "unrelated_branch": null,
+      "witness_test": "src/api/user/__tests__/parseUserId.test.ts",
+      "description": "commonValidation.ts moves to common/validation/rules.ts while parseUserId newly imports it from the old path",
+      "learned_from": "TypeScript runs C and D (2026-12-13/14): 8 of run D's 12 broken cases were tests importing a module another task had moved"
+    },
+    {
+      "id": "error_text",
+      "category": "error_text",
+      "left": "work/error-text-def",
+      "right": "work/error-text-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "ask",
+      "expected_kind": "",
+      "expected_target_substring": "findById",
+      "unrelated_branch": null,
+      "witness_test": "src/api/user/__tests__/isUnknownUser.test.ts",
+      "description": "The message for an unknown user changes while isUnknownUser compares it with 'User not found'",
+      "learned_from": "Rust trial 2026-12-21, C08/F08: tasks disagreed on how a refusal is reported"
+    },
+    {
+      "id": "behaviour_over_http",
+      "category": "behaviour_over_http",
+      "left": "work/http-order-def",
+      "right": "work/http-order-use",
+      "ground_truth": "breaks_merged",
+      "expected_outcome": "serialize",
+      "expected_kind": "behaviour",
+      "expected_target_substring": "sers",
+      "unrelated_branch": null,
+      "witness_test": "src/api/user/__tests__/firstUser.test.ts",
+      "description": "GET /users lists the newest user first while the other branch expects Alice first; the two meet only through the route",
+      "learned_from": "TypeScript runs D and E, pair C02/F02: page size 25 on main, 10 expected"
+    },
+    {
+      "id": "control_same_value",
+      "category": "control_same_value",
+      "left": "work/same-value-def",
+      "right": "work/same-value-use",
+      "ground_truth": "safe_merged",
+      "expected_outcome": "clear",
+      "expected_kind": "",
+      "expected_target_substring": "",
+      "unrelated_branch": null,
+      "witness_test": "src/common/__tests__/acknowledge.test.ts",
+      "description": "ServiceResponse.success's default status moves into a constant with the same value; acknowledge still gets 200",
+      "learned_from": "TypeScript run 2026-12-12 seq 5: a refactor that kept every value was sent to verification"
     }
   ],
   "queue_scenarios": [

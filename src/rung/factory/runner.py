@@ -9,14 +9,18 @@ import os
 import signal
 import subprocess
 import sys
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
 from rung.factory.canon import enc, truncate
 from rung.factory.git_ops import cas_advance, scratch_worktree, speculative_merge
-from rung.factory.ir import RepairTicket, Wave, WavePlan
+from rung.factory.ir import Interaction, Question, RepairTicket, Wave, WavePlan
+from rung.factory.planner import PROVEN_KINDS
+
+# Plans one branch (a commit) against a base commit, to see what a landing gave it to answer.
+Replan = Callable[[str, str], WavePlan]
 
 
 @dataclass(frozen=True)
@@ -55,6 +59,7 @@ class LandResult:
     failed: tuple[str, ...]
     outcomes: tuple[WaveOutcome, ...]
     repair_tickets: tuple[RepairTicket, ...]
+    questions: tuple[Question, ...] = ()  # of the branches left out until these are answered
 
 
 def _attestation_signature(
@@ -222,7 +227,11 @@ class _RunnerState:
     signing_secret: bytes
     actual_base: str
     speculative_base: str
+    replan: Replan | None = None
     cas_halted: bool = False
+    landed: set[str] = field(default_factory=set)
+    held: list[str] = field(default_factory=list)
+    questions: list[Question] = field(default_factory=list)
 
 
 @dataclass
@@ -318,6 +327,7 @@ def _try_land_refs(state: _RunnerState, refs: Sequence[str], acc: _WaveAcc) -> b
 
     state.speculative_base = cand
     acc.landed.extend(refs)
+    state.landed.update(refs)
     acc.last_pass_att = pass_att
     return True
 
@@ -335,9 +345,48 @@ def _run_parallel_batch(state: _RunnerState, refs: tuple[str, ...], acc: _WaveAc
     _run_parallel_batch(state, refs[mid:], acc)
 
 
+def _stopped_by_a_landing(state: _RunnerState, ref: str, acc: _WaveAcc) -> bool:
+    """Whether a branch that landed in this run changed a value `ref` relies on (or the reverse), so `ref` now has a
+    question, or in `strict` a hold, that it didn't have when the plan was made."""
+    if state.replan is None or state.cas_halted or not any(
+        ix.value is not None and ref in (ix.left, ix.right) and state.landed & {ix.left, ix.right}
+        for ix in state.plan.interactions
+    ):
+        return False
+    base, head = state.speculative_base, state.sha_by_ref[ref]
+    try:
+        again = state.replan(base, head)
+    except Exception as exc:  # whatever went wrong, others have landed: leave this one out and report them
+        acc.tickets.append(RepairTicket(
+            ref=ref, base_sha=base, blocked_by=(state.plan.base_ref,), reason_kind="replan_failed", interactions=(),
+            diagnostics=truncate(f"could not be planned again after another branch landed: {exc}"),
+        ))
+        state.held.append(ref)
+        return True
+    names = {base: state.plan.base_ref, head: ref}  # it planned commits: say the branches' names
+
+    def named(ix: Interaction) -> Interaction:
+        detail = ix.detail
+        for commit, name in names.items():
+            detail = detail.replace(commit, name)
+        value = ix.value and replace(ix.value, changed_by=names[ix.value.changed_by])
+        return replace(ix, left=names[ix.left], right=names[ix.right], detail=detail, value=value)
+
+    for ticket in again.repair_tickets:
+        if ticket.reason_kind not in PROVEN_KINDS:
+            acc.tickets.append(replace(ticket, ref=ref, blocked_by=(state.plan.base_ref,),
+                                       interactions=tuple(named(ix) for ix in ticket.interactions)))
+            state.held.append(ref)
+            return True
+    for q in again.questions:
+        state.questions.append(replace(q, ref=ref, change=replace(q.change, changed_by=names[q.change.changed_by])))
+    return bool(again.questions)
+
+
 def _run_serialized_verify(state: _RunnerState, refs: tuple[str, ...], acc: _WaveAcc) -> None:
     for ref in refs:
-        _try_land_refs(state, (ref,), acc)
+        if not _stopped_by_a_landing(state, ref, acc):
+            _try_land_refs(state, (ref,), acc)
 
 
 def _execute_wave(state: _RunnerState, wave: Wave) -> WaveOutcome:
@@ -369,8 +418,12 @@ def execute_plan(
     dry_run: bool = False,
     timeout_s: float = 300.0,
     secret: bytes | None = None,
+    replan: Replan | None = None,
 ) -> LandResult:
-    """Execute a `WavePlan` via speculative merges, isolated verification, bisection, and CAS advance."""
+    """Execute a `WavePlan` via speculative merges, isolated verification, bisection, and CAS advance.
+
+    With `replan`, a branch whose pair meeting carries a changed value is planned again once the other one landed, and
+    is left out when that gives it a question."""
     if timeout_s <= 0:
         raise ValueError(f"timeout_s must be positive, got {timeout_s}")
 
@@ -391,6 +444,7 @@ def execute_plan(
         signing_secret=signing_secret,
         actual_base=plan.base_sha,
         speculative_base=plan.base_sha,
+        replan=replan,
     )
 
     landed: list[str] = []
@@ -410,8 +464,9 @@ def execute_plan(
         start_sha=plan.base_sha,
         end_sha=state.actual_base,
         landed=tuple(landed),
-        held=plan.held,
+        held=(*plan.held, *state.held),
         failed=tuple(failed),
         outcomes=tuple(outcomes),
         repair_tickets=tuple(tickets),
+        questions=(*plan.questions, *state.questions),
     )
